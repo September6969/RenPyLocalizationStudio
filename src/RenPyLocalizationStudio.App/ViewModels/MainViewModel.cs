@@ -38,7 +38,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
         _taskCoordinator = taskCoordinator;
         _messenger = messenger;
         TranslationWorkspace = translation;
-        Workspaces = [translation, tl, extra, patch, archive, diagnostics];
+        Workspaces = [translation, new AgentWorkspaceViewModel(session, translation), tl, extra, patch, archive, diagnostics];
         _currentWorkspace = translation;
         _accentColor = theme.AccentColor;
         _accentPreviewBrush = CreateAccentBrush(_accentColor);

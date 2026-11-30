@@ -15,6 +15,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RenPyLocalizationStudio.Tes
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RenPyLocalizationStudio.ProcessTestHelper", "tests\RenPyLocalizationStudio.ProcessTestHelper\RenPyLocalizationStudio.ProcessTestHelper.csproj", "{7C3D263B-102A-42E1-B63B-1E7D6B27BFCB}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RenPyLocalizationStudio.Cli", "src\RenPyLocalizationStudio.Cli\RenPyLocalizationStudio.Cli.csproj", "{233B3689-D19E-490F-8ED1-38584DB076C1}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -73,6 +75,18 @@ Global
 		{7C3D263B-102A-42E1-B63B-1E7D6B27BFCB}.Release|x64.Build.0 = Release|Any CPU
 		{7C3D263B-102A-42E1-B63B-1E7D6B27BFCB}.Release|x86.ActiveCfg = Release|Any CPU
 		{7C3D263B-102A-42E1-B63B-1E7D6B27BFCB}.Release|x86.Build.0 = Release|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Debug|x64.Build.0 = Debug|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Debug|x86.Build.0 = Debug|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Release|Any CPU.Build.0 = Release|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Release|x64.ActiveCfg = Release|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Release|x64.Build.0 = Release|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Release|x86.ActiveCfg = Release|Any CPU
+		{233B3689-D19E-490F-8ED1-38584DB076C1}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -82,5 +96,6 @@ Global
 		{4706E57E-6F56-4879-9E15-8ABB0ED0A872} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{553508E5-9C98-4F8B-A868-DAD921A37752} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{7C3D263B-102A-42E1-B63B-1E7D6B27BFCB} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{233B3689-D19E-490F-8ED1-38584DB076C1} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

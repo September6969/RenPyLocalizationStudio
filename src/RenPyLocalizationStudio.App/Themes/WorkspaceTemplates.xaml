@@ -3,6 +3,46 @@
                     xmlns:vm="clr-namespace:RenPyLocalizationStudio.App.ViewModels"
                     xmlns:views="clr-namespace:RenPyLocalizationStudio.App.Views">
     <DataTemplate DataType="{x:Type vm:SimpleSidebarViewModel}"><views:SimpleSidebarView /></DataTemplate>
+    <DataTemplate DataType="{x:Type vm:AgentSidebar}">
+        <StackPanel Margin="14">
+            <TextBlock Text="Agent 工作区" FontWeight="SemiBold"/>
+            <TextBlock Margin="0,12,0,2" Text="{Binding Session.ProjectName}" TextWrapping="Wrap"/>
+            <TextBlock Text="{Binding Session.Language}" Foreground="{DynamicResource TextMutedBrush}"/>
+        </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="{x:Type vm:AgentDocument}">
+        <DockPanel Margin="14">
+            <StackPanel DockPanel.Dock="Top">
+                <TextBlock Text="翻译任务包" FontSize="16" FontWeight="SemiBold"/>
+                <Label Content="导出位置（新文件夹或 ZIP）" Target="{Binding ElementName=ExportPath}"/>
+                <TextBox x:Name="ExportPath" Text="{Binding Destination, UpdateSourceTrigger=PropertyChanged}"/>
+                <WrapPanel Margin="0,4,0,12">
+                    <Button Content="导出任务" Command="{Binding ExportCommand}"/>
+                    <CheckBox Margin="10,0" VerticalAlignment="Center" Content="包含已有译文供校对" IsChecked="{Binding Revise}"/>
+                </WrapPanel>
+                <Label Content="任务 ID" Target="{Binding ElementName=JobId}"/>
+                <TextBox x:Name="JobId" Text="{Binding Job, UpdateSourceTrigger=PropertyChanged}"/>
+                <Label Content="结果文件（JSONL）" Target="{Binding ElementName=ResultsPath}"/>
+                <TextBox x:Name="ResultsPath" Text="{Binding Results, UpdateSourceTrigger=PropertyChanged}"/>
+                <WrapPanel Margin="0,6">
+                    <Button Content="校验并预览" Command="{Binding PreviewCommand}"/>
+                    <Button Margin="6,0" Content="接受选中项" Command="{Binding AcceptCommand}"/>
+                    <Button Content="接受全部" Command="{Binding AcceptAllCommand}"/>
+                </WrapPanel>
+                <TextBlock Text="{Binding Message}" Margin="0,4" TextWrapping="Wrap"/>
+            </StackPanel>
+            <DataGrid ItemsSource="{Binding Changes}" SelectedItem="{Binding Selected}" AutoGenerateColumns="False"
+                      IsReadOnly="True" EnableRowVirtualization="True" MinColumnWidth="100" CanUserAddRows="False">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="原文" Binding="{Binding Original}" Width="*"/>
+                    <DataGridTextColumn Header="当前译文" Binding="{Binding Before}" Width="*"/>
+                    <DataGridTextColumn Header="建议译文" Binding="{Binding After}" Width="*"/>
+                    <DataGridTextColumn Header="理由" Binding="{Binding Reason}" Width="*"/>
+                    <DataGridTextColumn Header="位置" Binding="{Binding Evidence}" Width="*"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </DockPanel>
+    </DataTemplate>
     <DataTemplate DataType="{x:Type vm:TranslationSidebarViewModel}"><views:TranslationSidebarView /></DataTemplate>
     <DataTemplate DataType="{x:Type vm:TranslationMainContentViewModel}"><views:TranslationMainView /></DataTemplate>
     <DataTemplate DataType="{x:Type vm:TranslationInspectorViewModel}"><views:TranslationInspectorView /></DataTemplate>

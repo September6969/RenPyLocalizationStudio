@@ -78,6 +78,15 @@ internal static class Program
         var diagnostics = new DiagnosticsWorkspaceViewModel(session, messenger);
         using var main = new MainViewModel(session, session.Tasks, theme, coordinator, messenger, workspace, tl, extra, patch, archive, diagnostics);
         var window = new MainWindow(main);
+        main.CurrentWorkspace = main.Workspaces.Single(item => item.Id == "agent");
+        foreach (var width in new[] { 720, 1500 })
+        {
+            typeof(MainWindow).GetMethod("UpdateResponsiveLayout", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(window, [(double)width]);
+            Render((FrameworkElement)window.Content, $"agent-{width}", width);
+            if (!Descendants<Button>((FrameworkElement)window.Content).Any(button => button.Content as string == "导出任务" && button.Command is not null))
+                throw new Exception("Agent 导出命令未接线。");
+        }
+        main.CurrentWorkspace = workspace;
         workspace.SearchText = "";
         workspace.SelectedItem = workspace.VisibleItems.First();
         foreach (var width in new[] { 720, 900, 1180, 1500 })
