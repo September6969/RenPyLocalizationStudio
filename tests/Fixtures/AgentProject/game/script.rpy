@@ -16,3 +16,6 @@ screen notes():
     text "Notice board"
     textbutton _("Garden") action Return()
     text ("Room " + player_name)
+
+image bg lobby = Solid("#274054")
+image bg garden = Solid("#345b46")

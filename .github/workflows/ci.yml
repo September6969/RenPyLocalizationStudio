@@ -60,7 +60,9 @@ jobs:
           }
       - name: Ren'Py SDK lint fixture
         shell: pwsh
-        run: ./scripts/verify-sdk-lint.ps1 -SdkExe ./.ci/renpy-8.5.2-sdk/renpy.exe
+        run: |
+          ./scripts/verify-sdk-lint.ps1 -SdkExe ./.ci/renpy-8.5.2-sdk/renpy.exe
+          ./scripts/verify-sdk-lint.ps1 -SdkExe ./.ci/renpy-8.5.2-sdk/renpy.exe -FixtureName AgentProject
       - name: Build complete framework-dependent package
         shell: pwsh
         env:
