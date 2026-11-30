@@ -1,5 +1,5 @@
-using Microsoft.Data.Sqlite;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 
 namespace RenPyLocalizationStudio.Core.Agent;
 
@@ -13,7 +13,9 @@ internal sealed class AgentLedger : IDisposable
     {
         _connection = new(new SqliteConnectionStringBuilder
         {
-            DataSource = Path.Combine(directory, "ledger.db"), Pooling = false, DefaultTimeout = 5
+            DataSource = Path.Combine(directory, "ledger.db"),
+            Pooling = false,
+            DefaultTimeout = 5
         }.ToString());
         _connection.Open();
         using var command = _connection.CreateCommand();
@@ -23,6 +25,7 @@ internal sealed class AgentLedger : IDisposable
                 id INTEGER PRIMARY KEY, entry TEXT NOT NULL, batch INTEGER NOT NULL, translation TEXT NOT NULL,
                 reason TEXT NOT NULL, digest TEXT UNIQUE NOT NULL, received TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS current(entry TEXT PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS lease(batch INTEGER PRIMARY KEY,worker TEXT NOT NULL,expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 action TEXT NOT NULL, entry TEXT NOT NULL, revision INTEGER NOT NULL);
             """;
@@ -44,11 +47,23 @@ internal sealed class AgentLedger : IDisposable
         advance.Transaction = transaction;
         advance.CommandText = """
             INSERT INTO current(entry,revision,state) VALUES($key,$id,'submitted')
-            ON CONFLICT(entry) DO UPDATE SET revision=excluded.revision,state='submitted';
+            ON CONFLICT(entry) DO UPDATE SET revision=excluded.revision,state=CASE
+                WHEN current.revision=$base OR current.state='retry' OR
+                    (SELECT translation FROM revision WHERE id=current.revision)=(SELECT translation FROM revision WHERE id=$id)
+                THEN 'submitted' ELSE 'conflict' END;
             INSERT INTO audit(action,entry,revision) VALUES('submit',$key,$id);
             """;
         advance.Parameters.Add("$key", SqliteType.Text);
         advance.Parameters.Add("$id", SqliteType.Integer);
+        advance.Parameters.Add("$base", SqliteType.Integer);
+        using var repeat = _connection.CreateCommand();
+        repeat.Transaction = transaction;
+        repeat.CommandText = """
+            UPDATE current SET state='submitted' WHERE entry=$key AND state='retry'
+                AND revision=(SELECT id FROM revision WHERE digest=$digest)
+            """;
+        repeat.Parameters.Add("$key", SqliteType.Text);
+        repeat.Parameters.Add("$digest", SqliteType.Text);
         foreach (var result in results)
         {
             token.ThrowIfCancellationRequested();
@@ -57,7 +72,14 @@ internal sealed class AgentLedger : IDisposable
             command.Parameters["$value"].Value = result.Translation;
             command.Parameters["$reason"].Value = result.Reason;
             command.Parameters["$digest"].Value = TranslationIdentity.Hash(JsonSerializer.Serialize(result, AgentPackage.Json));
-            if (command.ExecuteScalar() is not long revision) continue;
+            if (command.ExecuteScalar() is not long revision)
+            {
+                repeat.Parameters["$key"].Value = result.Key;
+                repeat.Parameters["$digest"].Value = command.Parameters["$digest"].Value;
+                repeat.ExecuteNonQuery();
+                continue;
+            }
+            advance.Parameters["$base"].Value = result.BaseRevision ?? 0;
             advance.Parameters["$key"].Value = result.Key;
             advance.Parameters["$id"].Value = revision;
             advance.ExecuteNonQuery();
@@ -79,6 +101,25 @@ internal sealed class AgentLedger : IDisposable
         return rows;
     }
 
+    public void Decide(string key, long selectedRevision, long expectedCurrent, bool accept)
+    {
+        using var transaction = _connection.BeginTransaction();
+        using var command = _connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            UPDATE current SET revision=$id,state=$state WHERE entry=$key AND revision=$expected
+            AND EXISTS(SELECT 1 FROM revision WHERE entry=$key AND id=$id)
+            """;
+        command.Parameters.AddWithValue("$key", key);
+        command.Parameters.AddWithValue("$id", selectedRevision);
+        command.Parameters.AddWithValue("$expected", expectedCurrent);
+        command.Parameters.AddWithValue("$state", accept ? "submitted" : "rejected");
+        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("条目已更新，请重新读取修订。");
+        command.CommandText = "INSERT INTO audit(action,entry,revision) VALUES($state,$key,$id)";
+        command.ExecuteNonQuery();
+        transaction.Commit();
+    }
+
     public void Retry(string key, long revision)
     {
         using var transaction = _connection.BeginTransaction();
@@ -91,6 +132,30 @@ internal sealed class AgentLedger : IDisposable
         command.CommandText = "INSERT INTO audit(action,entry,revision) VALUES('retry',$key,$id)";
         command.ExecuteNonQuery();
         transaction.Commit();
+    }
+
+    public int? Claim(IEnumerable<int> pendingBatches, string worker)
+    {
+        if (string.IsNullOrWhiteSpace(worker) || worker.Length > 128) throw new InvalidDataException("领取者名称须为 1 至 128 字符。");
+        using var transaction = _connection.BeginTransaction();
+        using var command = _connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "DELETE FROM lease WHERE expires <= unixepoch();";
+        command.ExecuteNonQuery();
+        command.CommandText = "SELECT batch,worker FROM lease";
+        var owners = new Dictionary<int, string>();
+        using (var reader = command.ExecuteReader())
+            while (reader.Read()) owners.Add(reader.GetInt32(0), reader.GetString(1));
+        var available = pendingBatches.Distinct().ToArray();
+        var next = available.FirstOrDefault(batch => owners.GetValueOrDefault(batch) == worker);
+        if (next == 0) next = available.FirstOrDefault(batch => !owners.ContainsKey(batch));
+        if (next == 0) { transaction.Commit(); return null; }
+        command.CommandText = "INSERT INTO lease VALUES($batch,$worker,unixepoch()+900) ON CONFLICT(batch) DO UPDATE SET expires=excluded.expires";
+        command.Parameters.AddWithValue("$batch", next);
+        command.Parameters.AddWithValue("$worker", worker);
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        return next;
     }
 
     public void Dispose() => _connection.Dispose();

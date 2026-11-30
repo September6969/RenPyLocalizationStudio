@@ -86,6 +86,13 @@ internal static class Program
             if (!Descendants<Button>((FrameworkElement)window.Content).Any(button => button.Content as string == "导出任务" && button.Command is not null))
                 throw new Exception("Agent 导出命令未接线。");
         }
+        using (var appearance = new ThemeService())
+        {
+            appearance.SetLight(true);
+            Render((FrameworkElement)window.Content, "agent-light", 1500);
+            appearance.SetLight(false);
+        }
+        VerifyAgentReview();
         main.CurrentWorkspace = workspace;
         workspace.SearchText = "";
         workspace.SelectedItem = workspace.VisibleItems.First();
@@ -302,6 +309,60 @@ internal static class Program
         Console.WriteLine("Full windows at 720/900/1180/1500 rendered; placeholder button, undo, Ctrl+F, Ctrl+S, busy guard, F8 and shortcut scope verified.");
     }
 
+    private static void VerifyAgentReview()
+    {
+        var trial = Directory.CreateTempSubdirectory("rls-ui-agent-");
+        string? jobDirectory = null;
+        try
+        {
+            var fixture = Path.GetFullPath("tests/Fixtures/AgentProject");
+            var project = Path.Combine(trial.FullName, "project");
+            foreach (var file in Directory.EnumerateFiles(fixture, "*.rpy", SearchOption.AllDirectories))
+            {
+                var copy = Path.Combine(project, Path.GetRelativePath(fixture, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+                File.Copy(file, copy);
+            }
+            var fs = new FileSystemService();
+            var session = new ProjectSessionViewModel(new ProjectAnalysisService(fs), new ProjectCatalogService(fs), new ProjectWriter(fs),
+                new Dialog(), new Confirmation(), new AppSettingsStore(Path.Combine(trial.FullName, "settings.json")), new Theme(), new TaskCenterViewModel())
+            { ProjectPath = project, Language = "schinese" };
+            Wait(session.AnalyzeAsync());
+            using var translation = new TranslationWorkspaceViewModel(session);
+            var agent = new AgentDocument(session, translation) { Destination = Path.Combine(trial.FullName, "package") };
+            var host = new ContentControl { Content = agent };
+            Render(host, "agent-new-task", 900);
+            void Click(string label)
+            {
+                var button = Descendants<Button>(host).Single(b => b.Content as string == label);
+                var command = (CommunityToolkit.Mvvm.Input.IAsyncRelayCommand)button.Command;
+                command.Execute(null);
+                Wait(command.ExecutionTask!);
+            }
+            Click("导出任务");
+            if (!Guid.TryParse(agent.Job, out var id)) throw new Exception("导出失败：" + session.Tasks.StatusMessage);
+            jobDirectory = Path.Combine(RenPyLocalizationStudio.Core.Agent.AgentJob.DefaultRegistry, id.ToString("N"));
+            var batch = RenPyLocalizationStudio.Core.Agent.AgentContext.Batches(session.Snapshot!, 6000, false, default).First();
+            var target = batch.Targets[0];
+            var result = new RenPyLocalizationStudio.Core.Agent.AgentResult(id, "schinese", batch.Number, target.Key, "试译 " + target.Original, "核对剧情语境");
+            agent.Results = Path.Combine(trial.FullName, "result.jsonl");
+            File.WriteAllText(agent.Results, System.Text.Json.JsonSerializer.Serialize(result, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
+            Click("校验并预览");
+            Render(host, "agent-review-populated", 1080);
+            if (agent.Changes.Count != 1) throw new Exception("审阅差异数量不正确：" + agent.Message);
+            Click("接受全部");
+            if (!session.HasUnsavedChanges) throw new Exception("接受提案未更新译文：" + agent.Message);
+            Wait(session.SaveAsync(false));
+            if (!Directory.EnumerateFiles(project, "*.rpy", SearchOption.AllDirectories).Any(file => File.ReadAllText(file).Contains("试译")))
+                throw new Exception("桌面保存未回填夹具");
+        }
+        finally
+        {
+            trial.Delete(true);
+            if (jobDirectory != null && Directory.Exists(jobDirectory)) Directory.Delete(jobDirectory, true);
+        }
+    }
+
     private static void Wait(Task task)
     {
         var frame = new System.Windows.Threading.DispatcherFrame();
@@ -313,7 +374,7 @@ internal static class Program
     private static void Render(FrameworkElement element, string name, int width)
     {
         if (element is Panel panel && panel.Background is null)
-            panel.Background = (Brush)Application.Current.Resources["BackgroundLevel0"];
+            panel.SetResourceReference(Panel.BackgroundProperty, "BackgroundLevel0");
         TextOptions.SetTextRenderingMode(element, TextRenderingMode.Grayscale);
         element.Measure(new Size(width, 650));
         element.Arrange(new Rect(0, 0, width, 650));

@@ -163,6 +163,12 @@ public sealed class ProjectSessionViewModel : ObservableObject
     private UiLayoutSettings _uiLayout = new();
     public UiLayoutSettings UiLayout { get => _uiLayout; private set => SetProperty(ref _uiLayout, value); }
     public void UpdateUiLayout(UiLayoutSettings layout) => UiLayout = layout.Normalize();
+    private bool _lightAppearance;
+    public bool LightAppearance
+    {
+        get => _lightAppearance;
+        set { if (SetProperty(ref _lightAppearance, value)) _theme.SetLight(value); }
+    }
     public bool HasUnsavedChanges => Snapshot?.TranslationUnits.Any(unit => unit.IsDirty) == true;
 
     public string SdkPath
@@ -180,6 +186,7 @@ public sealed class ProjectSessionViewModel : ObservableObject
         if (load.Status == OperationStatus.Failed)
             Tasks.StatusMessage = load.Diagnostics.FirstOrDefault()?.Message ?? "设置读取失败，已使用默认设置。";
         UiLayout = (saved.UiLayout ?? new()).Normalize();
+        LightAppearance = saved.LightAppearance;
         _theme.TryApplyAccent(saved.AccentColor, out _);
         if (!string.IsNullOrWhiteSpace(saved.SdkPath)) _sdkPath = saved.SdkPath;
         AutoSaveEnabled = saved.AutoSaveEnabled;
@@ -327,7 +334,7 @@ public sealed class ProjectSessionViewModel : ObservableObject
                 AutoSaveEnabled,
                 positionIsCurrent ? _lastTranslationItemId : null,
                 positionIsCurrent ? _lastTranslationViewMode : null,
-                positionIsCurrent ? _lastTranslationGroupingMode : null, _workspaceStates.Values.ToArray(), UiLayout), cancellationToken);
+                positionIsCurrent ? _lastTranslationGroupingMode : null, _workspaceStates.Values.ToArray(), UiLayout, LightAppearance), cancellationToken);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

@@ -3,6 +3,17 @@ namespace RenPyLocalizationStudio.Core.Services;
 public static class ProjectWriteCoordination
 {
     private static readonly AsyncLocal<string?> ActiveProject = new();
+    private static readonly AsyncLocal<bool> ExternalCommit = new();
+    internal static bool IsAgentCommit => ExternalCommit.Value;
+
+    internal static void CheckWritePath(string path)
+    {
+        for (FileSystemInfo? item = new FileInfo(path); item != null; item = Directory.GetParent(item.FullName))
+        {
+            if (item.LinkTarget != null || item.Exists && item.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("Agent 写入路径含链接或重解析点。");
+        }
+    }
 
     private static string DirectoryFor(ProjectRoot project)
     {
@@ -24,9 +35,12 @@ public static class ProjectWriteCoordination
         if (ActiveProject.Value == directory) return await work().ConfigureAwait(false);
         using var writer = await OpenExclusiveAsync(Path.Combine(directory, "writer.lock"), token).ConfigureAwait(false);
         if (external) CheckEditors(project);
+        var previousProject = ActiveProject.Value;
+        var previousExternal = ExternalCommit.Value;
         ActiveProject.Value = directory;
+        ExternalCommit.Value = external;
         try { return await work().ConfigureAwait(false); }
-        finally { ActiveProject.Value = null; }
+        finally { ActiveProject.Value = previousProject; ExternalCommit.Value = previousExternal; }
     }
 
     public static void CheckEditors(ProjectRoot project)

@@ -55,6 +55,7 @@ def verify(cli, server, project):
                       "key": key, "translation": "修订 " + original, "reason": "协议测试"}
             submitted = call("translation_submit", {"jsonl": json.dumps(result)})
             assert not submitted.get("isError"), submitted
+            assert call("changes_apply", {}).get("isError"), "无授权会话成功写入"
             state = json.loads(call("job_status", {})["content"][0]["text"])
             assert state["submitted"] == 1, state
             assert call("source_read", {"path": "../outside", "start": 1, "limit": 2}).get("isError")

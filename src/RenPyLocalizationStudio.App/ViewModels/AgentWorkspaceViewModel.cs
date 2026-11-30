@@ -11,10 +11,19 @@ public sealed class AgentWorkspaceViewModel : WorkspaceViewModelBase
         : base("agent", "Agent", "\uE943")
     {
         SidebarContent = new AgentSidebar(session);
-        MainContent = new AgentDocument(session, translation);
+        var document = new AgentDocument(session, translation);
+        MainContent = document;
+        InspectorContent = new AgentInspector(document);
+        IsInspectorOpen = false;
     }
     public override WorkspaceSidebarViewModelBase SidebarContent { get; }
     public override WorkspaceMainContentViewModelBase MainContent { get; }
+    public override WorkspaceInspectorViewModelBase InspectorContent { get; }
+}
+
+public sealed class AgentInspector(AgentDocument document) : WorkspaceInspectorViewModelBase
+{
+    public AgentDocument Document { get; } = document;
 }
 
 public sealed class AgentSidebar(ProjectSessionViewModel session) : WorkspaceSidebarViewModelBase
@@ -22,7 +31,7 @@ public sealed class AgentSidebar(ProjectSessionViewModel session) : WorkspaceSid
     public ProjectSessionViewModel Session { get; } = session;
 }
 
-public sealed class AgentDocument : WorkspaceMainContentViewModelBase
+public sealed partial class AgentDocument : WorkspaceMainContentViewModelBase
 {
     private readonly ProjectSessionViewModel _session;
     private readonly TranslationWorkspaceViewModel _translation;
@@ -44,14 +53,40 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
         PreviewCommand = new AsyncRelayCommand(() => WorkAsync(false));
         AcceptCommand = new AsyncRelayCommand(() => AcceptAsync(false));
         AcceptAllCommand = new AsyncRelayCommand(() => AcceptAsync(true));
+        OverviewCommand = new AsyncRelayCommand(RefreshOverviewAsync);
+        AcceptRevisionCommand = new AsyncRelayCommand(() => DecideRevisionAsync(true));
+        RejectRevisionCommand = new AsyncRelayCommand(() => DecideRevisionAsync(false));
+        RollbackPreviewCommand = new AsyncRelayCommand(() => RollbackAsync(false));
+        RollbackCommand = new AsyncRelayCommand(() => RollbackAsync(true));
+        ConfirmMemoryCommand = new AsyncRelayCommand(ConfirmMemoryAsync);
+        RefreshPatchesCommand = new AsyncRelayCommand(RefreshPatchesAsync);
+        InspectPatchCommand = new AsyncRelayCommand(InspectPatchAsync);
+        ApplyPatchCommand = new AsyncRelayCommand(ApplyPatchAsync);
         GrantCommand = new RelayCommand(() => SetGrant(true));
         RevokeCommand = new RelayCommand(() => SetGrant(false));
-        _session.SnapshotChanged += (_, _) => Invalidate();
+        _session.SnapshotChanged += (_, _) =>
+        {
+            Invalidate();
+            Job = "";
+            Known = [];
+            KnownJob = null;
+            Memory = [];
+            MemoryItem = null;
+            Extra = [];
+            Overview = "";
+        };
     }
     public string Job { get => _job; set { if (SetProperty(ref _job, value)) Invalidate(); } }
     public string Destination { get => _path; set => SetProperty(ref _path, value); }
     public string Results { get => _results; set { if (SetProperty(ref _results, value)) Invalidate(); } }
     public bool Revise { get => _revise; set => SetProperty(ref _revise, value); }
+    public string SourceLanguage { get; set; } = "und";
+    public int Budget { get; set; } = 6000;
+    public string? FileScope { get; set; }
+    public string? LabelScope { get; set; }
+    public string? SceneScope { get; set; }
+    public bool QualityScope { get; set; }
+    public bool FilterScope { get; set; }
     public IReadOnlyList<AgentChange> Changes { get => _changes; private set => SetProperty(ref _changes, value); }
     public AgentChange? Selected { get => _selected; set => SetProperty(ref _selected, value); }
     public string Message { get => _message; private set => SetProperty(ref _message, value); }
@@ -75,10 +110,24 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
             var execution = new AgentExecution(job);
             if (grant)
             {
-                var session = execution.GrantTranslationSession(TimeSpan.FromHours(5));
+                if (ModeIndex is < 0 or > 2) throw new InvalidOperationException("请选择权限模式。");
+                var mode = (AgentMode)ModeIndex;
+                execution.SetMode(mode);
+                if (mode == AgentMode.ReadOnly)
+                {
+                    execution.RevokeAll();
+                    Message = "只读模式已生效，已有写入授权均已撤销。";
+                    return;
+                }
+                var scopes = GrantTranslation ? AgentWriteScope.Translation : 0;
+                if (GrantExtra) scopes |= AgentWriteScope.ExtraStrings;
+                if (GrantReplace) scopes |= AgentWriteScope.Replace;
+                if (GrantPatch) scopes |= AgentWriteScope.StandardPatch;
+                if (scopes == 0) throw new InvalidOperationException("请选择授权类型，或启用只读模式。");
+                var session = execution.GrantSession(TimeSpan.FromHours(5), scopes);
                 try { System.Windows.Clipboard.SetText(session); }
                 catch { execution.RevokeAll(); throw; }
-                Message = "本任务的普通译文写入授权已复制，有效期五小时。请将它设为 Agent 进程的 RLS_AGENT_SESSION。";
+                Message = $"本任务授权已复制（{scopes}），有效期五小时。请将它设为 Agent 进程的 RLS_AGENT_SESSION。";
             }
             else
             {
@@ -95,6 +144,12 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
         Changes = [];
         Selected = null;
         _reviewSnapshot = null;
+        Revisions = [];
+        Operations = [];
+        Operation = null;
+        PatchIds = [];
+        PatchId = null;
+        PatchChange = null;
         Message = "";
     }
 
@@ -112,6 +167,23 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
         var resultPath = Results;
         var destination = Destination;
         var revise = Revise;
+        var budget = Budget;
+        var sourceLanguage = string.IsNullOrWhiteSpace(SourceLanguage) ? "und" : SourceLanguage.Trim();
+        IReadOnlySet<string>? keys = null;
+        if (export && FilterScope)
+        {
+            if (_translation.IsComputing || _translation.NeedsResultsRefresh)
+            {
+                Message = "请先在翻译工作区刷新筛选结果。";
+                return Task.CompletedTask;
+            }
+            var units = _translation.VisibleItems.Select(item => item.Unit).ToHashSet();
+            var shared = _translation.VisibleItems.Select(item => item.SharedString).ToHashSet();
+            keys = TranslationReadSnapshot.Capture(sessionSnapshot).Where(row => row.Unit != null ? units.Contains(row.Unit) : shared.Contains(row.Shared))
+                .Select(TranslationIdentity.Key).ToHashSet(StringComparer.Ordinal);
+        }
+        static string? Field(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        var scope = new AgentExportScope(Field(FileScope), Field(LabelScope), Field(SceneScope), QualityScope, keys);
         Invalidate();
         return _session.Tasks.RunAsync(export ? "正在导出 Agent 任务" : "正在校验 Agent 结果", async token =>
         {
@@ -120,7 +192,7 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
                 throw new InvalidOperationException(string.Join(Environment.NewLine, analyzed.Diagnostics.Select(d => d.Message)));
             if (export)
             {
-                var manifest = await Task.Run(() => AgentPackage.Export(snapshot, destination, AgentJob.DefaultRegistry, 6000, revise, "und", token), token);
+                var manifest = await Task.Run(() => AgentPackage.Export(snapshot, destination, AgentJob.DefaultRegistry, budget, revise, sourceLanguage, token, scope), token);
                 if (!ReferenceEquals(sessionSnapshot, _session.Snapshot)) return;
                 Job = manifest.JobId.ToString();
                 Message = $"已导出 {manifest.BatchCount} 个批次，包含 {manifest.TargetCount} 条翻译目标。";

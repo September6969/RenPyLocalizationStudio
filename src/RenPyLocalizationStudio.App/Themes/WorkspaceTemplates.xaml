@@ -3,6 +3,18 @@
                     xmlns:vm="clr-namespace:RenPyLocalizationStudio.App.ViewModels"
                     xmlns:views="clr-namespace:RenPyLocalizationStudio.App.Views">
     <DataTemplate DataType="{x:Type vm:SimpleSidebarViewModel}"><views:SimpleSidebarView /></DataTemplate>
+    <DataTemplate DataType="{x:Type vm:AgentInspector}">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="12">
+                <TextBlock Text="变更详情" FontWeight="SemiBold"/>
+                <TextBlock Text="{Binding Document.Selected.Evidence, TargetNullValue=请在审阅表中选择条目。}" TextWrapping="Wrap" Margin="0,8"/>
+                <TextBlock Text="{Binding Document.Selected.Original}" TextWrapping="Wrap"/>
+                <TextBlock Text="{Binding Document.Selected.Before}" TextWrapping="Wrap" Foreground="{DynamicResource TextMutedBrush}" Margin="0,8"/>
+                <TextBlock Text="{Binding Document.Selected.After}" TextWrapping="Wrap"/>
+                <TextBlock Text="{Binding Document.Selected.Reason}" TextWrapping="Wrap" Margin="0,8"/>
+            </StackPanel>
+        </ScrollViewer>
+    </DataTemplate>
     <DataTemplate DataType="{x:Type vm:AgentSidebar}">
         <StackPanel Margin="14">
             <TextBlock Text="Agent 工作区" FontWeight="SemiBold"/>
@@ -11,7 +23,9 @@
         </StackPanel>
     </DataTemplate>
     <DataTemplate DataType="{x:Type vm:AgentDocument}">
-        <DockPanel Margin="14">
+        <TabControl Margin="8">
+        <TabItem Header="翻译任务">
+        <DockPanel Margin="6">
             <StackPanel DockPanel.Dock="Top">
                 <TextBlock Text="翻译任务包" FontSize="16" FontWeight="SemiBold"/>
                 <Label Content="导出位置（新文件夹或 ZIP）" Target="{Binding ElementName=ExportPath}"/>
@@ -20,6 +34,17 @@
                     <Button Content="导出任务" Command="{Binding ExportCommand}"/>
                     <CheckBox Margin="10,0" VerticalAlignment="Center" Content="包含已有译文供校对" IsChecked="{Binding Revise}"/>
                 </WrapPanel>
+                <Expander Header="分包范围与预算">
+                    <WrapPanel Margin="0,4">
+                        <Label Content="源语言"/><TextBox Width="64" Text="{Binding SourceLanguage}"/>
+                        <Label Content="估算预算"/><TextBox Width="72" Text="{Binding Budget}"/>
+                        <Label Content="文件"/><TextBox Width="120" Text="{Binding FileScope}"/>
+                        <Label Content="Label"/><TextBox Width="100" Text="{Binding LabelScope}"/>
+                        <Label Content="场景声明"/><TextBox Width="120" Text="{Binding SceneScope}"/>
+                        <CheckBox Content="当前筛选范围" IsChecked="{Binding FilterScope}"/>
+                        <CheckBox Content="质量异常" IsChecked="{Binding QualityScope}"/>
+                    </WrapPanel>
+                </Expander>
                 <Label Content="任务 ID" Target="{Binding ElementName=JobId}"/>
                 <TextBox x:Name="JobId" Text="{Binding Job, UpdateSourceTrigger=PropertyChanged}"/>
                 <Label Content="结果文件（留空读取已提交的译文）" Target="{Binding ElementName=ResultsPath}"/>
@@ -28,8 +53,7 @@
                     <Button Content="校验并预览" Command="{Binding PreviewCommand}"/>
                     <Button Margin="6,0" Content="接受选中项" Command="{Binding AcceptCommand}"/>
                     <Button Content="接受全部" Command="{Binding AcceptAllCommand}"/>
-                    <Button Margin="6,0" Content="授权普通译文写入（5 小时）" Command="{Binding GrantCommand}"/>
-                    <Button Content="撤销授权" Command="{Binding RevokeCommand}"/>
+
                 </WrapPanel>
                 <TextBlock Text="{Binding Message}" Margin="0,4" TextWrapping="Wrap"/>
             </StackPanel>
@@ -44,6 +68,81 @@
                 </DataGrid.Columns>
             </DataGrid>
         </DockPanel>
+        </TabItem>
+        <TabItem Header="总览与记录">
+            <DockPanel Margin="8">
+                <StackPanel DockPanel.Dock="Top">
+                    <WrapPanel><Button Content="刷新项目任务" Command="{Binding OverviewCommand}"/>
+                        <ComboBox Width="260" Margin="8,0" ItemsSource="{Binding Known}" SelectedItem="{Binding KnownJob}" DisplayMemberPath="JobId" ToolTip="恢复选中的本地任务"/></WrapPanel>
+                    <TextBlock Text="{Binding Overview}" Margin="0,8" TextWrapping="Wrap"/>
+                    <WrapPanel><ComboBox ItemsSource="{Binding Operations}" SelectedItem="{Binding Operation}" Width="240" ToolTip="已记录的文件操作"/>
+                        <Button Content="预览回滚" Command="{Binding RollbackPreviewCommand}"/><Button Content="回滚操作" Command="{Binding RollbackCommand}"/></WrapPanel>
+                    <TextBlock Text="{Binding Message}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <WrapPanel DockPanel.Dock="Bottom"><Button Content="选用此修订" Command="{Binding AcceptRevisionCommand}"/>
+                    <Button Content="拒绝此修订" Command="{Binding RejectRevisionCommand}"/></WrapPanel>
+                <DataGrid ItemsSource="{Binding Revisions}" SelectedItem="{Binding SelectedRevision}" AutoGenerateColumns="False" IsReadOnly="True" EnableRowVirtualization="True">
+                    <DataGrid.Columns><DataGridTextColumn Header="版本" Binding="{Binding Revision}"/>
+                        <DataGridTextColumn Header="批次" Binding="{Binding Batch}"/><DataGridTextColumn Header="状态" Binding="{Binding State}"/>
+                        <DataGridTextColumn Header="译文" Binding="{Binding Translation}" Width="*"/><DataGridTextColumn Header="理由" Binding="{Binding Reason}" Width="*"/></DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+        </TabItem>
+        <TabItem Header="额外文本">
+            <DockPanel Margin="8"><Button DockPanel.Dock="Top" HorizontalAlignment="Left" Content="扫描候选" Command="{Binding OverviewCommand}"/>
+                <DataGrid ItemsSource="{Binding Extra}" AutoGenerateColumns="False" IsReadOnly="True" EnableRowVirtualization="True">
+                    <DataGrid.Columns><DataGridTextColumn Header="候选" Binding="{Binding Text}" Width="*"/>
+                        <DataGridTextColumn Header="类型" Binding="{Binding Kind}"/><DataGridTextColumn Header="置信度" Binding="{Binding Confidence}"/>
+                        <DataGridTextColumn Header="来源" Binding="{Binding RelativePath}"/><DataGridTextColumn Header="行" Binding="{Binding Line}"/></DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+        </TabItem>
+        <TabItem Header="术语与记忆">
+            <DockPanel Margin="8"><WrapPanel DockPanel.Dock="Top">
+                <Button Content="读取项目记忆" Command="{Binding OverviewCommand}"/>
+                <Button Content="确认选中修订" Command="{Binding ConfirmMemoryCommand}"/></WrapPanel>
+                <DataGrid ItemsSource="{Binding Memory}" SelectedItem="{Binding MemoryItem}" AutoGenerateColumns="False" IsReadOnly="True" EnableRowVirtualization="True">
+                    <DataGrid.Columns><DataGridTextColumn Header="版本" Binding="{Binding Revision}"/>
+                        <DataGridTextColumn Header="类别" Binding="{Binding Proposal.Kind}"/><DataGridTextColumn Header="名称" Binding="{Binding Proposal.Name}"/>
+                        <DataGridTextColumn Header="建议" Binding="{Binding Proposal.Value}" Width="*"/>
+                        <DataGridTextColumn Header="出处" Binding="{Binding Proposal.SourcePath}"/>
+                        <DataGridTextColumn Header="行" Binding="{Binding Proposal.SourceLine}"/>
+                        <DataGridCheckBoxColumn Header="当前确认" Binding="{Binding Current, Mode=OneWay}"/></DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+        </TabItem>
+        <TabItem Header="补丁审阅">
+            <DockPanel Margin="6">
+                <StackPanel DockPanel.Dock="Top">
+                    <WrapPanel><Button Content="读取任务提案" Command="{Binding RefreshPatchesCommand}"/>
+                        <ComboBox Width="230" ItemsSource="{Binding PatchIds}" SelectedItem="{Binding PatchId}"/>
+                        <Button Content="预览差异" Command="{Binding InspectPatchCommand}"/>
+                        <Button Content="审阅并应用" Command="{Binding ApplyPatchCommand}"/></WrapPanel>
+                    <TextBlock Text="{Binding PatchChange.Proposal.Kind}" Margin="0,6"/>
+                    <TextBlock Text="{Binding PatchChange.Proposal.Reason}" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Message}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                    <GroupBox Header="当前文件"><TextBox IsReadOnly="True" Text="{Binding PatchChange.Preview.OriginalText, Mode=OneWay}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></GroupBox>
+                    <GroupBox Grid.Column="1" Header="应用后"><TextBox IsReadOnly="True" Text="{Binding PatchChange.Preview.UpdatedText, Mode=OneWay}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></GroupBox>
+                </Grid>
+            </DockPanel>
+        </TabItem>
+        <TabItem Header="接口权限">
+            <StackPanel Margin="12">
+                <TextBlock Text="当前任务的写入授权" FontWeight="SemiBold"/>
+                <TextBlock Text="默认仅提交提案。签发后可自动回填普通译文，以下权限可单独追加。" Margin="0,6" TextWrapping="Wrap"/>
+                <ComboBox Width="180" HorizontalAlignment="Left" ItemsSource="{Binding Modes}" SelectedIndex="{Binding ModeIndex}"/>
+                <CheckBox Content="普通译文" IsChecked="{Binding GrantTranslation}"/>
+                <CheckBox Content="额外字符串" IsChecked="{Binding GrantExtra}"/>
+                <CheckBox Content="Replace 规则" IsChecked="{Binding GrantReplace}"/>
+                <CheckBox Content="标准补丁模块" IsChecked="{Binding GrantPatch}"/>
+                <WrapPanel Margin="0,8"><Button Content="应用模式和所选授权" Command="{Binding GrantCommand}"/>
+                    <Button Margin="6,0" Content="撤销本任务授权" Command="{Binding RevokeCommand}"/></WrapPanel>
+                <TextBlock Text="{Binding Message}" TextWrapping="Wrap"/>
+            </StackPanel>
+        </TabItem>
+        </TabControl>
     </DataTemplate>
     <DataTemplate DataType="{x:Type vm:TranslationSidebarViewModel}"><views:TranslationSidebarView /></DataTemplate>
     <DataTemplate DataType="{x:Type vm:TranslationMainContentViewModel}"><views:TranslationMainView /></DataTemplate>

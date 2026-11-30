@@ -258,6 +258,12 @@ public sealed class FileSystemService : IFileSystemService
                 (!File.Exists(target) || !string.Equals(await ComputeHashAsync(target, cancellationToken).ConfigureAwait(false),
                     request.ExpectedSha256, StringComparison.OrdinalIgnoreCase)))
                 return OperationResult<AtomicWriteSummary>.Failure(FileDiagnostic("EXTERNAL_MODIFICATION", "文件在准备提交时发生变化。", request.Target.RelativePath));
+            if (ProjectWriteCoordination.IsAgentCommit)
+            {
+                ProjectWriteCoordination.CheckEditors(request.Target.Root);
+                ProjectWriteCoordination.CheckWritePath(target);
+                ProjectWriteCoordination.CheckWritePath(target + request.BackupSuffix);
+            }
             var backupCreated = false;
             if (File.Exists(target))
             {

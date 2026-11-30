@@ -138,7 +138,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
                 _editLease = null;
             }
         }
-        if (args.PropertyName is nameof(ProjectSessionViewModel.AutoSaveEnabled) or nameof(ProjectSessionViewModel.UiLayout) &&
+        if (args.PropertyName is nameof(ProjectSessionViewModel.AutoSaveEnabled) or nameof(ProjectSessionViewModel.UiLayout) or nameof(ProjectSessionViewModel.LightAppearance) &&
             !string.IsNullOrWhiteSpace(Session.ProjectPath))
             ScheduleSettingsPersistence();
     }

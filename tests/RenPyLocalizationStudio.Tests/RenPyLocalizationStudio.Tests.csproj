@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\RenPyLocalizationStudio.Core\RenPyLocalizationStudio.Core.csproj" />
+    <ProjectReference Include="..\..\src\RenPyLocalizationStudio.Cli\RenPyLocalizationStudio.Cli.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\src\RenPyLocalizationStudio.App\RenPyLocalizationStudio.App.csproj" />
     <ProjectReference Include="..\RenPyLocalizationStudio.ProcessTestHelper\RenPyLocalizationStudio.ProcessTestHelper.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>

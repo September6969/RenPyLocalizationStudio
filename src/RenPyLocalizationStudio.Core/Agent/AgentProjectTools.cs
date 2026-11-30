@@ -43,6 +43,37 @@ public sealed class AgentProjectTools
         return scan.IsSuccess && scan.Value != null ? scan.Value : throw new InvalidDataException(string.Join("\n", scan.Diagnostics.Select(d => d.Message)));
     }
 
+    public async Task<object> ReadRulesAsync(ProjectSnapshot snapshot, CancellationToken token)
+    {
+        var patch = await PatchAsync(snapshot, null, token).ConfigureAwait(false);
+        if (!patch.IsSuccess || patch.Value == null) throw new InvalidDataException(string.Join("\n", patch.Diagnostics.Select(d => d.Message)));
+        var lines = patch.Value.OriginalText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var inside = false;
+        var number = 0;
+        var rows = new List<object>();
+        var statements = new List<string>();
+        var pattern = new Regex("""^s = s\.replace\("(?<a>(?:\\.|[^"\\])*)", "(?<b>(?:\\.|[^"\\])*)"\)$""",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+        foreach (var line in lines)
+        {
+            number++;
+            var statement = line.Trim();
+            if (statement == "# RLS-ZZZ-BEGIN REPLACEMENTRULES") { inside = true; continue; }
+            if (statement == "# RLS-ZZZ-END REPLACEMENTRULES") { inside = false; continue; }
+            if (!inside) continue;
+            statements.Add(line);
+            var match = pattern.Match(statement);
+            if (match.Success) rows.Add(new
+            {
+                order = rows.Count,
+                line = number,
+                source = TextUtilities.UnescapeRenPyString(match.Groups["a"].Value),
+                replacement = TextUtilities.UnescapeRenPyString(match.Groups["b"].Value)
+            });
+        }
+        return new { patch.Value.RelativePath, rules = rows, managedSource = statements };
+    }
+
     public OperationResult<ReplacementValidationSummary> ValidateRules(ProjectSnapshot snapshot, ReplacementRule[] rules)
     {
         if (rules.Length > 1024 || rules.Any(rule => rule is null || rule.Source is null || rule.Replacement is null))

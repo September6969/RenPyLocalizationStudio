@@ -1,5 +1,7 @@
 # RenPy Localization Studio 项目交接说明
 
+Agent 工作区从 `aed95a6` 开始开发。入口、协议、测试命令和已知限制见[Agent 工作区手册](docs/agent-workspace.md)。修改写入权限或恢复逻辑时运行 AgentWorkspaceTests、AgentProcessTests 以及文件包和 stdio 集成测试。
+
 > 给后续 AI / 开发者：先阅读本文件、`README.md` 和根目录约束，再扫描 `src/`、`tests/`。不要仅根据界面文字推断功能是否完成，应检查真实命令、服务实现和测试。
 
 ## 1. 项目定位

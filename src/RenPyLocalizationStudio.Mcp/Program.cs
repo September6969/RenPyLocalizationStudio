@@ -49,7 +49,7 @@ internal sealed class WorkspaceTools(JobScope scope)
     public object Status() => scope.Job.Status(false);
 
     [McpServerTool(Name = "translation_next"), Description("领取下一未完成批次。返回稳定目标标识、基线、说话人和出处。")]
-    public object Next() => scope.Job.Status(true);
+    public object Next(string? worker = null) => scope.Job.Status(true, worker);
 
     [McpServerTool(Name = "translation_validate"), Description("根据可信基线校验 JSONL 结果，返回差异和诊断供审阅。")]
     public Task<AgentReview> Validate(string jsonl, CancellationToken token) => Review(jsonl, false, token);
@@ -76,6 +76,10 @@ internal sealed class WorkspaceTools(JobScope scope)
     public async Task<object> Extra(CancellationToken token) =>
         await new AgentProjectTools().ExtraAsync(await scope.ReadAsync(token), token);
 
+    [McpServerTool(Name = "replace_list"), Description("读取受管 Replace 区块的规则顺序、位置和代码原文。")]
+    public async Task<object> ExistingRules(CancellationToken token) =>
+        await new AgentProjectTools().ReadRulesAsync(await scope.ReadAsync(token), token);
+
     [McpServerTool(Name = "replace_validate"), Description("对项目原文、译文和额外字符串检查 Replace 匹配与规则冲突。")]
     public async Task<object> Rules(ReplacementRule[] rules, CancellationToken token) =>
         new AgentProjectTools().ValidateRules(await scope.ReadAsync(token), rules);
@@ -87,6 +91,37 @@ internal sealed class WorkspaceTools(JobScope scope)
     [McpServerTool(Name = "patch_preview"), Description("按结构化模块参数生成补丁预览，供人工审阅。")]
     public async Task<object> PatchPreview(AgentPatchInput proposal, CancellationToken token) =>
         await new AgentProjectTools().PatchAsync(await scope.ReadAsync(token), proposal, token);
+
+    [McpServerTool(Name = "extra_propose"), Description("基于当前额外文本扫描证据提交额外字符串提案。")]
+    public Task<AgentPatchChange> ExtraProposal(Dictionary<string, string> strings, string reason, CancellationToken token) =>
+        Propose(new(PatchModuleKind.ExtraStrings, null, null, strings, reason), token);
+
+    [McpServerTool(Name = "replace_propose"), Description("提交带来源理由的 Replace 规则及受管模块差异。")]
+    public Task<AgentPatchChange> RuleProposal(ReplacementRule[] rules, string reason, CancellationToken token) =>
+        Propose(new(PatchModuleKind.ReplacementRules, null, rules, null, reason), token);
+
+    [McpServerTool(Name = "patch_propose"), Description("登记补丁提案、理由及生成时的文件基线，返回可审阅的差异标识。")]
+    public async Task<AgentPatchChange> Propose(AgentPatchInput proposal, CancellationToken token) =>
+        await new AgentExecution(scope.Job).ProposePatchAsync(await scope.ReadAsync(token), proposal, token);
+
+    [McpServerTool(Name = "patch_apply"), Description("按具体授权应用已登记的标准模块；自定义代码由桌面界面逐项确认。")]
+    public async Task<AgentExecutionReport> ApplyPatch(string id, CancellationToken token) =>
+        await new AgentExecution(scope.Job).ApplyPatchAsync(await scope.ReadAsync(token), id,
+            Environment.GetEnvironmentVariable("RLS_AGENT_SESSION"), token);
+
+    [McpServerTool(Name = "glossary_propose"), Description("提出带源码证据的术语、人物、风格或剧情记忆修订。")]
+    public async Task<object> Memory(MemoryProposal proposal, CancellationToken token)
+    {
+        var project = await scope.ReadAsync(token);
+        return new
+        {
+            revision = new AgentMemory(AgentJob.DefaultRegistry, scope.Job.Manifest.ProjectId, project.Language)
+            .Propose(project, scope.Job, proposal)
+        };
+    }
+
+    [McpServerTool(Name = "glossary_list"), Description("项目共享记忆，包括来源、版本及人工确认状态。")]
+    public object Memories() => new AgentMemory(AgentJob.DefaultRegistry, scope.Job.Manifest.ProjectId, scope.Language).List();
 
     private async Task<AgentReview> Review(string jsonl, bool submit, CancellationToken token)
     {

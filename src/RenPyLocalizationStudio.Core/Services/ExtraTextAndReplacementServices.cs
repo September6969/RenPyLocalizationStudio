@@ -168,7 +168,10 @@ public sealed partial class ExtraTextScanService : IExtraTextScanService
 }
 
 public sealed record ReplacementRule(Guid Id, string Source, string Replacement, bool Enabled, int Order, string? Description = null);
-public sealed record ReplacementValidationSummary(IReadOnlyList<ReplacementRule> OrderedRules, IReadOnlyList<Diagnostic> Diagnostics, IReadOnlyDictionary<Guid, int> MatchCounts);
+public sealed record ReplacementValidationSummary(IReadOnlyList<ReplacementRule> OrderedRules, IReadOnlyList<Diagnostic> Diagnostics, IReadOnlyDictionary<Guid, int> MatchCounts)
+{
+    public IReadOnlyDictionary<Guid, int> Occurrences { get; init; } = new Dictionary<Guid, int>();
+}
 public sealed record ReplacementValidationRequest(IReadOnlyList<ReplacementRule> Rules, IReadOnlyList<string> IndexedTexts);
 public interface IReplacementRuleService
 {
@@ -184,7 +187,7 @@ public sealed class ReplacementRuleService : IReplacementRuleService
     {
         var diagnostics = new List<Diagnostic>();
         var rules = request.Rules.Where(x => x.Enabled).OrderBy(x => x.Order).ToArray();
-        foreach (var rule in rules.Where(x => string.IsNullOrEmpty(x.Source))) diagnostics.Add(PatchDiagnostic("REPLACE_EMPTY_SOURCE", "替换源文本不能为空。"));
+        foreach (var rule in rules.Where(x => string.IsNullOrEmpty(x.Source))) diagnostics.Add(PatchDiagnostic("REPLACE_EMPTY_SOURCE", "替换源文本不能为空。", DiagnosticSeverity.Error));
         foreach (var group in rules.GroupBy(x => x.Source, StringComparer.Ordinal).Where(x => x.Count() > 1)) diagnostics.Add(PatchDiagnostic("REPLACE_DUPLICATE", $"源文本存在多条规则：{group.Key}"));
         if (request.Rules.GroupBy(rule => rule.Id).Any(group => group.Count() > 1))
             return OperationResult<ReplacementValidationSummary>.Failure(PatchDiagnostic("REPLACE_DUPLICATE_ID", "规则标识重复。", DiagnosticSeverity.Error));
@@ -210,8 +213,33 @@ public sealed class ReplacementRuleService : IReplacementRuleService
         foreach (var cycle in FindCycles(edges))
             diagnostics.Add(PatchDiagnostic("REPLACE_CYCLE",
                 $"替换规则形成循环：{string.Join(" → ", cycle.Select(id => rulesById[id].Source))}", DiagnosticSeverity.Error));
-        var counts = rules.ToDictionary(x => x.Id, x => request.IndexedTexts.Count(text => text.Contains(x.Source, StringComparison.Ordinal)));
-        var summary = new ReplacementValidationSummary(rules, diagnostics, counts);
+        var counts = new Dictionary<Guid, int>();
+        var occurrences = new Dictionary<Guid, int>();
+        foreach (var rule in rules)
+        {
+            var matched = 0;
+            var hits = 0;
+            if (rule.Source.Length > 0)
+            {
+                foreach (var text in request.IndexedTexts)
+                {
+                    var offset = text.IndexOf(rule.Source, StringComparison.Ordinal);
+                    if (offset < 0) continue;
+                    matched++;
+                    while (offset >= 0)
+                    {
+                        hits++;
+                        offset = text.IndexOf(rule.Source, offset + rule.Source.Length, StringComparison.Ordinal);
+                    }
+                }
+                if (matched == 0) diagnostics.Add(PatchDiagnostic("REPLACE_NO_MATCH", $"“{rule.Source}”未命中索引文本。"));
+                if (rules.Any(other => other.Source.Length > rule.Source.Length && other.Source.Contains(rule.Source, StringComparison.Ordinal)))
+                    diagnostics.Add(PatchDiagnostic("REPLACE_SUBSTRING", $"“{rule.Source}”也是其他规则原文的子串，须复核执行顺序。"));
+            }
+            counts[rule.Id] = matched;
+            occurrences[rule.Id] = hits;
+        }
+        var summary = new ReplacementValidationSummary(rules, diagnostics, counts) { Occurrences = occurrences };
         return new(diagnostics.Any(x => x.Severity == DiagnosticSeverity.Error) ? OperationStatus.Failed : diagnostics.Count > 0 ? OperationStatus.SucceededWithWarnings : OperationStatus.Succeeded, summary, diagnostics);
     }
 

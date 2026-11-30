@@ -62,6 +62,96 @@ public sealed class AgentWorkspaceTests
         finally { output.Delete(true); }
     }
 
+    [Fact]
+    public async Task PatchPermissionsPreserveUserBytesAndRollbackNewFile()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl);
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var trial = Directory.CreateTempSubdirectory();
+        try
+        {
+            var registry = Path.Combine(trial.FullName, "state");
+            var task = AgentPackage.Export(snapshot, Path.Combine(trial.FullName, "job"), registry, 6000, false, "en", default);
+            var job = new AgentJob(registry, task.JobId);
+            var execution = new AgentExecution(job);
+            var input = new AgentPatchInput(RenPyLocalizationStudio.Core.Services.PatchModuleKind.DefaultLanguage, null, null, null, "初始化目标语言");
+            var proposal = await execution.ProposePatchAsync(snapshot, input, default);
+            var translations = execution.GrantTranslationSession(TimeSpan.FromMinutes(1));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => execution.ApplyPatchAsync(snapshot, proposal.Id, translations, default));
+            Assert.Throws<UnauthorizedAccessException>(() => execution.GrantSession(TimeSpan.FromMinutes(2), AgentWriteScope.StandardPatch));
+            execution.SetMode(AgentMode.Autonomous);
+            var grant = execution.GrantSession(TimeSpan.FromMinutes(2), AgentWriteScope.StandardPatch);
+            var applied = await execution.ApplyPatchAsync(snapshot, proposal.Id, grant, default);
+            Assert.Equal("applied", Assert.Single(applied.Files).State);
+            var patchPath = Path.Combine(Path.GetDirectoryName(project.TlPath)!, "zzz.rpy");
+            Assert.Contains("# RLS-ZZZ-BEGIN DEFAULTLANGUAGE", await File.ReadAllTextAsync(patchPath));
+            var rollback = await execution.RollbackAsync(snapshot, applied.Operation, grant, true, default);
+            Assert.Equal("rolled_back", Assert.Single(rollback.Files).State);
+            Assert.False(File.Exists(patchPath));
+            var user = "# 用户维护区\r\n\r\n\r\n";
+            await File.WriteAllTextAsync(patchPath, user, new System.Text.UTF8Encoding(true));
+            var custom = await execution.ProposePatchAsync(snapshot, input with
+            {
+                Kind = RenPyLocalizationStudio.Core.Services.PatchModuleKind.CustomCode,
+                Value = "# 人工确认演示"
+            }, default);
+            Assert.StartsWith(user, custom.Preview.UpdatedText);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => execution.ApplyPatchAsync(snapshot, custom.Id, grant, default));
+            var manual = await execution.ApplyHumanReviewedPatchAsync(snapshot, custom.Id, default);
+            Assert.Equal("applied", Assert.Single(manual.Files).State);
+            Assert.StartsWith(user, await File.ReadAllTextAsync(patchPath));
+        }
+        finally { trial.Delete(true); }
+    }
+
+    [Fact]
+    public async Task KnowledgeRequiresEvidenceAndExplicitRevision()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl);
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var trial = Directory.CreateTempSubdirectory();
+        try
+        {
+            var registry = Path.Combine(trial.FullName, "state");
+            var task = AgentPackage.Export(snapshot, Path.Combine(trial.FullName, "job"), registry, 6000, false, "en", default);
+            var job = new AgentJob(registry, task.JobId);
+            var memory = new AgentMemory(registry, task.ProjectId, task.Language);
+            var item = new MemoryProposal(MemoryKind.Glossary, "Hello", "你好", "常用问候", snapshot.Sources[0].RelativePath, 2);
+            var id = memory.Propose(snapshot, job, item);
+            Assert.Equal(id, memory.Propose(snapshot, job, item));
+            memory.Confirm(id);
+            var stale = memory.Propose(snapshot, job, item with { Value = "您好" });
+            Assert.Throws<InvalidDataException>(() => memory.Confirm(stale));
+            var next = memory.Propose(snapshot, job, item with { Value = "您好", BaseRevision = id });
+            memory.Confirm(next);
+            Assert.Equal(next, Assert.Single(memory.List(), row => row.Current).Revision);
+            Assert.Throws<InvalidDataException>(() => memory.Propose(snapshot, job, item with { SourceLine = 999 }));
+        }
+        finally { trial.Delete(true); }
+    }
+
+    [Fact]
+    public async Task ImportRejectsChangedReadOnlyMemberBeforeRegisteringResults()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl);
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var trial = Directory.CreateTempSubdirectory();
+        try
+        {
+            var registry = Path.Combine(trial.FullName, "state");
+            var dir = Path.Combine(trial.FullName, "package");
+            var manifest = AgentPackage.Export(snapshot, dir, registry, 6000, false, "en", default);
+            var job = new AgentJob(registry, manifest.JobId);
+            File.WriteAllText(Path.Combine(dir, "permissions.json"), "{}");
+            Assert.Throws<InvalidDataException>(() => AgentResultPackage.Import(snapshot, job, dir, default));
+            var zip = Path.Combine(trial.FullName, "input.zip");
+            ZipFile.CreateFromDirectory(dir, zip);
+            Assert.Throws<InvalidDataException>(() => AgentResultPackage.Import(snapshot, job, zip, default));
+            Assert.Empty(job.Revisions());
+        }
+        finally { trial.Delete(true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

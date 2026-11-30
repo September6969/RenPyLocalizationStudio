@@ -2,6 +2,8 @@
 
 当前版本：**v0.4.0**。
 
+开发分支新增 Agent 工作区。桌面端负责生成任务、审阅差异、签发或撤销授权；外部 Agent 通过文件夹、ZIP、独立 CLI 或本地 stdio MCP 接手翻译。[操作手册与接口示例](docs/agent-workspace.md)
+
 RenPy Localization Studio 是一个面向 Ren’Py 人工本地化流程的 Windows 桌面工作台。它把 tl 生成、剧情流翻译、额外文本、替换规则、`zzz.rpy` 补丁以及解包/反编译安全服务收敛到同一项目界面。
 
 ## 主要能力

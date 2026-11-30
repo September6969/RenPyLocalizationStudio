@@ -54,8 +54,33 @@ public static class AgentResultPackage
         bounded.Position = 0;
         var manifest = JsonSerializer.Deserialize<AgentManifest>(bounded, AgentPackage.Json);
         if (manifest is null || manifest.SchemaVersion != job.Manifest.SchemaVersion || manifest.JobId != job.Manifest.JobId ||
-            manifest.ProjectId != job.Manifest.ProjectId || manifest.Language != job.Manifest.Language)
+            manifest.ProjectId != job.Manifest.ProjectId || manifest.Language != job.Manifest.Language ||
+            manifest.TargetCount != job.Manifest.TargetCount || manifest.BatchCount != job.Manifest.BatchCount ||
+            manifest.SourceLanguage != job.Manifest.SourceLanguage || manifest.Revise != job.Manifest.Revise ||
+            manifest.Files == null || manifest.Files.Count != job.Manifest.Files.Count ||
+            job.Manifest.Files.Any(pair => manifest.Files.GetValueOrDefault(pair.Key) != pair.Value))
             throw new InvalidDataException("任务包与本地任务不匹配。");
+    }
+
+    private static void CheckPayload(Stream stream, long length, string expected, CancellationToken token)
+    {
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
+        try
+        {
+            long total = 0;
+            int read;
+            while ((read = stream.Read(buffer)) > 0)
+            {
+                token.ThrowIfCancellationRequested();
+                total += read;
+                if (total > length) throw new InvalidDataException("成员实际长度超限。");
+                hash.AppendData(buffer, 0, read);
+            }
+            if (total != length || Convert.ToHexString(hash.GetHashAndReset()) != expected)
+                throw new InvalidDataException("任务包只读内容与本地基线不一致。");
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     private static bool ResultPath(string name) =>
@@ -83,6 +108,12 @@ public static class AgentResultPackage
         }
         var manifest = archive.GetEntry("manifest.json") ?? throw new InvalidDataException("任务包缺少清单。");
         using (var stream = manifest.Open()) CheckManifest(stream, manifest.Length, job);
+        foreach (var (name, expected) in job.Manifest.Files)
+        {
+            var entry = archive.GetEntry(name) ?? throw new InvalidDataException("任务包缺少已登记成员。");
+            using var source = entry.Open();
+            CheckPayload(source, entry.Length, expected, token);
+        }
         foreach (var entry in archive.Entries.Where(e => ResultPath(e.FullName)).OrderBy(e => e.FullName, StringComparer.Ordinal))
         {
             using var result = entry.Open();
@@ -100,6 +131,18 @@ public static class AgentResultPackage
         var manifest = Path.Combine(path, "manifest.json");
         Check(manifest);
         using (var stream = File.OpenRead(manifest)) CheckManifest(stream, stream.Length, job);
+        long total = 0;
+        foreach (var (name, expected) in job.Manifest.Files)
+        {
+            var member = Path.Combine(path, name);
+            for (var parent = new FileInfo(member).Directory; parent != null && parent.FullName != Path.GetFullPath(path); parent = parent.Parent)
+                Check(parent.FullName);
+            Check(member);
+            using var source = File.OpenRead(member);
+            if (source.Length > MaxExpandedBytes - total) throw new InvalidDataException("任务包大小超限。");
+            total += source.Length;
+            CheckPayload(source, source.Length, expected, token);
+        }
         var translations = Path.Combine(path, "translation");
         var directory = Path.Combine(translations, "results");
         Check(translations);

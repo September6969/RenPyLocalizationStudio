@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$Cli)
 $ErrorActionPreference = 'Stop'
 $Cli = (Resolve-Path -LiteralPath $Cli).Path
-$fixture = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../tests/Fixtures/SdkProject')).Path
+$fixture = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../tests/Fixtures/AgentProject')).Path
 $trial = [IO.Directory]::CreateTempSubdirectory('rls-agent-cli-')
 function Invoke-Rls([string[]]$Options) {
     $json = & dotnet $Cli @Options
