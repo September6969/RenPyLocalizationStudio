@@ -62,6 +62,8 @@ public sealed class ManagedPatchService : IManagedPatchService
         var diagnostics = new List<Diagnostic>();
         var updated = original;
         diagnostics.AddRange(ValidateManagedMarkers(original, request.RelativePath));
+        if (request.Modules.GroupBy(module => module.Kind).Any(group => group.Count() > 1))
+            diagnostics.Add(new(DiagnosticSeverity.Error, "PATCH_DUPLICATE_MODULE", "同一模块在请求中重复。", request.RelativePath));
         if (diagnostics.Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
         {
             var invalidPreview = new ManagedPatchPreview(request.RelativePath, original, original, diagnostics, hasBom, newLine, originalSha256, targetExists);
@@ -130,23 +132,32 @@ public sealed class ManagedPatchService : IManagedPatchService
             builder.Append("\n    old \"").Append(TextUtilities.EscapeRenPyString(entry.Old)).Append("\"\n    new \"").Append(TextUtilities.EscapeRenPyString(entry.New)).Append("\"\n");
         return new PatchModule(PatchModuleKind.ExtraStrings, builder.ToString().TrimEnd());
     }
-    private static string AppendBlock(string text, string block, string newLine) => text.Length == 0 ? block + newLine : text.TrimEnd('\r', '\n') + newLine + newLine + block + (text.EndsWith('\n') ? newLine : string.Empty);
+    private static string AppendBlock(string text, string block, string newLine) => text.Length == 0 ? block + newLine
+        : text + (text.EndsWith('\n') ? newLine : newLine + newLine) + block + (text.EndsWith('\n') ? newLine : string.Empty);
     private static string NormalizeNewLines(string text, string newLine) => text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\r", "\n", StringComparison.Ordinal).Replace("\n", newLine, StringComparison.Ordinal);
 
     private static IReadOnlyList<Diagnostic> ValidateManagedMarkers(string text, string relativePath)
     {
         var diagnostics = new List<Diagnostic>();
         var stack = new Stack<(string Name, int Line)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         var marker = new Regex("^[ \\t]*# RLS-ZZZ-(?<kind>BEGIN|END) (?<name>[A-Z_]+)[ \\t]*$", RegexOptions.CultureInvariant);
         var lines = TextUtilities.SliceLines(text);
         foreach (var line in lines)
         {
             var match = marker.Match(line.Content.TrimEnd('\r', '\n'));
-            if (!match.Success) continue;
+            if (!match.Success)
+            {
+                if (line.Content.TrimStart().StartsWith("# RLS-ZZZ-", StringComparison.Ordinal))
+                    diagnostics.Add(new(DiagnosticSeverity.Error, "PATCH_INVALID_MARKER", "受管标记格式错误。", relativePath, line.Number));
+                continue;
+            }
             var kind = match.Groups["kind"].Value;
             var name = match.Groups["name"].Value;
             if (kind == "BEGIN")
             {
+                if (!seen.Add(name))
+                    diagnostics.Add(new(DiagnosticSeverity.Error, "PATCH_DUPLICATE_MANAGED_BLOCK", $"重复受管区块 {name}。", relativePath, line.Number));
                 if (stack.Count > 0)
                 {
                     diagnostics.Add(new Diagnostic(DiagnosticSeverity.Error, "PATCH_NESTED_MANAGED_MARKER",

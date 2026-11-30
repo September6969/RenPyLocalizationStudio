@@ -14,6 +14,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
     private readonly WorkspaceTaskCoordinator _taskCoordinator;
     private readonly IMessenger _messenger;
     private bool _disposed;
+    private IDisposable? _editLease;
     private WorkspaceViewModelBase? _currentWorkspace;
     private string _accentColor;
     private Brush _accentPreviewBrush;
@@ -100,6 +101,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
         if (_disposed) return;
         _disposed = true;
         Session.PropertyChanged -= OnSessionPropertyChanged;
+        _editLease?.Dispose();
         TranslationWorkspace.PositionChanged -= OnTranslationPositionChanged;
         _messenger.UnregisterAll(this);
         TranslationWorkspace.Dispose();
@@ -126,6 +128,16 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
     private void OnSessionPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
         if (args.PropertyName == nameof(ProjectSessionViewModel.ProjectName)) OnPropertyChanged(nameof(WindowTitle));
+        if (args.PropertyName == nameof(ProjectSessionViewModel.HasUnsavedChanges))
+        {
+            if (Session.HasUnsavedChanges && Session.Snapshot is { } snapshot)
+                _editLease ??= RenPyLocalizationStudio.Core.Services.ProjectWriteCoordination.MarkEditing(new(snapshot.ProjectRoot));
+            else
+            {
+                _editLease?.Dispose();
+                _editLease = null;
+            }
+        }
         if (args.PropertyName is nameof(ProjectSessionViewModel.AutoSaveEnabled) or nameof(ProjectSessionViewModel.UiLayout) &&
             !string.IsNullOrWhiteSpace(Session.ProjectPath))
             ScheduleSettingsPersistence();

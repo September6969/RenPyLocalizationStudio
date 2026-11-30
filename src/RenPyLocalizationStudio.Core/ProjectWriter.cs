@@ -41,6 +41,7 @@ public sealed class ProjectWriter : IProjectSaveService
     private readonly TlParser _tlParser = new();
     private readonly TranslationValidator _validator = new();
     private readonly IFileSystemService _fileSystem;
+    internal Action<AtomicWriteRequest>? BeforeCommit { get; init; }
 
     public ProjectWriter(IFileSystemService fileSystem) => _fileSystem = fileSystem;
 
@@ -140,13 +141,10 @@ public sealed class ProjectWriter : IProjectSaveService
 
             var validationFile = CloneWithText(document.File, editedText);
             _tlParser.Parse(validationFile, document.RelativePath, snapshot.Language);
-            var write = await _fileSystem.AtomicWriteAsync(
-                new AtomicWriteRequest(
-                    targetResult.Value,
-                    document.File.Encode(editedText),
-                    request.ForceOverwrite ? null : expectedSha256),
-                progress,
-                cancellationToken).ConfigureAwait(false);
+            var writeRequest = new AtomicWriteRequest(targetResult.Value, document.File.Encode(editedText),
+                request.ForceOverwrite ? null : expectedSha256);
+            BeforeCommit?.Invoke(writeRequest);
+            var write = await _fileSystem.AtomicWriteAsync(writeRequest, progress, cancellationToken).ConfigureAwait(false);
             if (!write.IsSuccess)
             {
                 var fileDiagnostics = write.Diagnostics.Select(diagnostic => diagnostic.Code == "EXTERNAL_MODIFICATION"

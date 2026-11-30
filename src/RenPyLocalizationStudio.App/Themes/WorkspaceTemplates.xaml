@@ -22,12 +22,14 @@
                 </WrapPanel>
                 <Label Content="任务 ID" Target="{Binding ElementName=JobId}"/>
                 <TextBox x:Name="JobId" Text="{Binding Job, UpdateSourceTrigger=PropertyChanged}"/>
-                <Label Content="结果文件（JSONL）" Target="{Binding ElementName=ResultsPath}"/>
+                <Label Content="结果文件（留空读取已提交的译文）" Target="{Binding ElementName=ResultsPath}"/>
                 <TextBox x:Name="ResultsPath" Text="{Binding Results, UpdateSourceTrigger=PropertyChanged}"/>
                 <WrapPanel Margin="0,6">
                     <Button Content="校验并预览" Command="{Binding PreviewCommand}"/>
                     <Button Margin="6,0" Content="接受选中项" Command="{Binding AcceptCommand}"/>
                     <Button Content="接受全部" Command="{Binding AcceptAllCommand}"/>
+                    <Button Margin="6,0" Content="授权普通译文写入（5 小时）" Command="{Binding GrantCommand}"/>
+                    <Button Content="撤销授权" Command="{Binding RevokeCommand}"/>
                 </WrapPanel>
                 <TextBlock Text="{Binding Message}" Margin="0,4" TextWrapping="Wrap"/>
             </StackPanel>

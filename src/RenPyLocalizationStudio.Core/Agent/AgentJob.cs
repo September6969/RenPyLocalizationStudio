@@ -11,6 +11,7 @@ public sealed class AgentJob
     public static string DefaultRegistry => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "RenPyLocalizationStudio", "Agent", "jobs");
     private readonly string _directory;
+    internal string DirectoryPath => _directory;
     public AgentManifest Manifest { get; }
 
     public AgentJob(string registry, Guid job)
@@ -28,6 +29,29 @@ public sealed class AgentJob
 
     public AgentReview Review(ProjectSnapshot snapshot, string resultPath, bool submit, CancellationToken token)
     {
+        using var stream = new FileStream(resultPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Review(snapshot, stream, submit, token);
+    }
+
+    public AgentReview Review(ProjectSnapshot snapshot, Stream stream, bool submit, CancellationToken token)
+        => ValidateRows(snapshot, ReadResults(stream), submit, token);
+
+    private static IEnumerable<AgentResult> ReadResults(Stream stream)
+    {
+        if (stream.Length > 8 * 1024 * 1024) throw new InvalidDataException("单次提交上限为 8 MiB，请分批提交。");
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true), false, leaveOpen: true);
+        var count = 0;
+        while (reader.ReadLine() is { } line)
+        {
+            if (++count > 100_000 || line.Length > 128 * 1024) throw new InvalidDataException("结果行数或单行长度超限。");
+            yield return JsonSerializer.Deserialize<AgentResult>(line.TrimStart('\uFEFF'), AgentPackage.Json)
+                ?? throw new InvalidDataException($"第 {count} 行无效。");
+        }
+    }
+
+    private AgentReview ValidateRows(ProjectSnapshot snapshot, IEnumerable<AgentResult> incoming, bool submit, CancellationToken token,
+        HashSet<string>? committed = null)
+    {
         if (AgentPackage.ProjectId(snapshot) != Manifest.ProjectId || snapshot.Language != Manifest.Language)
             throw new InvalidDataException("项目或目标语言不匹配。");
         var sources = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(_directory, "sources.json")), AgentPackage.Json)
@@ -40,17 +64,11 @@ public sealed class AgentJob
         var errors = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var accepted = new List<AgentResult>();
-        using var stream = new FileStream(resultPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (stream.Length > 8 * 1024 * 1024) throw new InvalidDataException("单次提交上限为 8 MiB，请分批提交。");
-        using var reader = new StreamReader(stream, new UTF8Encoding(false, true), false);
         var lineNumber = 0;
-        while (reader.ReadLine() is { } line)
+        foreach (var result in incoming)
         {
             lineNumber++;
             token.ThrowIfCancellationRequested();
-            if (lineNumber > 100_000 || line.Length > 128 * 1024) throw new InvalidDataException("结果行数或单行长度超限。");
-            var result = JsonSerializer.Deserialize<AgentResult>(line.TrimStart('\uFEFF'), AgentPackage.Json)
-                ?? throw new InvalidDataException($"第 {lineNumber} 行无效。");
             if (result.JobId != Manifest.JobId || result.Language != Manifest.Language || string.IsNullOrWhiteSpace(result.Key) ||
                 !targets.TryGetValue(result.Key, out var entry) || result.Batch != entry.Batch || !seen.Add(result.Key))
             {
@@ -58,6 +76,17 @@ public sealed class AgentJob
                 continue;
             }
             var rows = current[result.Key].Take(2).ToArray();
+            if (committed is not null && rows.Length == 1 && rows[0].Original == entry.Target.Original)
+            {
+                var row = rows[0];
+                IEnumerable<TranslationUnit> definitions = row.Shared is { } shared ? shared.Definitions : [row.Unit!];
+                var states = definitions.Select(unit => (Current: unit.TranslationText,
+                    Applied: unit.TranslationText == result.Translation && committed.Contains(unit.FilePath))).ToArray();
+                if (states.Length > 0 && states.All(state => state.Applied)) continue;
+                if (row.Shared is not null && states.Any(state => state.Applied) &&
+                    states.All(state => state.Applied || state.Current == entry.Target.Baseline))
+                    rows[0] = row with { Conflict = false, Translation = entry.Target.Baseline };
+            }
             if (rows.Length != 1 || !rows[0].Writable || rows[0].Conflict || rows[0].Raw ||
                 rows[0].Original != entry.Target.Original || rows[0].Translation != entry.Target.Baseline ||
                 string.IsNullOrWhiteSpace(result.Translation) || string.IsNullOrWhiteSpace(result.Reason))
@@ -77,33 +106,36 @@ public sealed class AgentJob
         if (lineNumber == 0) errors.Add("提交文件为空。");
         if (submit && errors.Count == 0)
         {
-            var directory = Directory.CreateDirectory(Path.Combine(_directory, "submissions"));
-            var payload = JsonSerializer.Serialize(accepted, AgentPackage.Json);
-            var path = Path.Combine(directory.FullName, TranslationIdentity.Hash(payload) + ".json");
-            if (!File.Exists(path))
-            {
-                var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    File.WriteAllText(temporary, payload);
-                    token.ThrowIfCancellationRequested();
-                    try { File.Move(temporary, path); }
-                    catch (IOException) when (File.Exists(path)) { }
-                }
-                finally { File.Delete(temporary); }
-            }
+            using var ledger = new AgentLedger(_directory);
+            ledger.Submit(accepted, token);
         }
         return new(changes, errors);
     }
 
+    public IReadOnlyList<AgentRevision> Revisions(bool history = false)
+    {
+        using var ledger = new AgentLedger(_directory);
+        return ledger.Current(history);
+    }
+
+    public AgentReview PreviewSubmitted(ProjectSnapshot snapshot, CancellationToken token)
+    {
+        var current = Revisions().Where(row => row.State == "submitted").ToArray();
+        if (current.Length == 0) return new([], []);
+        var incoming = current.Select(row => new AgentResult(Manifest.JobId, Manifest.Language, row.Batch,
+            row.Key, row.Translation, row.Reason));
+        return ValidateRows(snapshot, incoming, false, token, new AgentExecution(this).CommittedDocuments(snapshot));
+    }
+
+    public void Retry(string key, long revision)
+    {
+        using var ledger = new AgentLedger(_directory);
+        ledger.Retry(key, revision);
+    }
+
     public object Status(bool nextOnly)
     {
-        var completed = new HashSet<string>(StringComparer.Ordinal);
-        var directory = Path.Combine(_directory, "submissions");
-        if (Directory.Exists(directory))
-            foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
-                foreach (var result in JsonSerializer.Deserialize<AgentResult[]>(File.ReadAllText(path), AgentPackage.Json)!)
-                    completed.Add(result.Key);
+        var completed = Revisions().Where(row => row.State == "submitted").Select(row => row.Key).ToHashSet(StringComparer.Ordinal);
         var pending = LoadTargets().Values.Where(entry => !completed.Contains(entry.Target.Key)).OrderBy(entry => entry.Batch);
         var next = pending.FirstOrDefault()?.Batch;
         return nextOnly ? new { Manifest.JobId, batch = next, targets = pending.TakeWhile(entry => entry.Batch == next).Select(entry => entry.Target) }

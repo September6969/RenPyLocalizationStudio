@@ -32,6 +32,9 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败，退出码：$LASTEXITC
 $cliProject = Join-Path $repoRoot 'src/RenPyLocalizationStudio.Cli/RenPyLocalizationStudio.Cli.csproj'
 dotnet publish $cliProject -c Release -r win-x64 --self-contained $selfContainedValue -o (Join-Path $output 'cli')
 if ($LASTEXITCODE -ne 0) { throw "CLI 发布失败，退出码：$LASTEXITCODE" }
+$mcpProject = Join-Path $repoRoot 'src/RenPyLocalizationStudio.Mcp/RenPyLocalizationStudio.Mcp.csproj'
+dotnet publish $mcpProject -c Release -r win-x64 --self-contained $selfContainedValue -o (Join-Path $output 'mcp')
+if ($LASTEXITCODE -ne 0) { throw "MCP 发布失败，退出码：$LASTEXITCODE" }
 & (Join-Path $PSScriptRoot 'prepare-tool-runtime.ps1') -OutputDirectory (Join-Path $output 'tools')
 Get-ChildItem -LiteralPath $output -Filter '*.pdb' -File -Recurse | Remove-Item -Force
 

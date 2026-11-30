@@ -44,6 +44,8 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
         PreviewCommand = new AsyncRelayCommand(() => WorkAsync(false));
         AcceptCommand = new AsyncRelayCommand(() => AcceptAsync(false));
         AcceptAllCommand = new AsyncRelayCommand(() => AcceptAsync(true));
+        GrantCommand = new RelayCommand(() => SetGrant(true));
+        RevokeCommand = new RelayCommand(() => SetGrant(false));
         _session.SnapshotChanged += (_, _) => Invalidate();
     }
     public string Job { get => _job; set { if (SetProperty(ref _job, value)) Invalidate(); } }
@@ -57,6 +59,36 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
     public IAsyncRelayCommand PreviewCommand { get; }
     public IAsyncRelayCommand AcceptCommand { get; }
     public IAsyncRelayCommand AcceptAllCommand { get; }
+
+    public IRelayCommand GrantCommand { get; }
+    public IRelayCommand RevokeCommand { get; }
+
+    private void SetGrant(bool grant)
+    {
+        try
+        {
+            if (_session.Snapshot is not { } snapshot || !Guid.TryParse(Job, out var id))
+                throw new InvalidOperationException("请先分析项目并填写任务 ID。");
+            var job = new AgentJob(AgentJob.DefaultRegistry, id);
+            if (job.Manifest.ProjectId != AgentPackage.ProjectId(snapshot) || job.Manifest.Language != snapshot.Language)
+                throw new InvalidOperationException("任务与当前项目或语言不匹配。");
+            var execution = new AgentExecution(job);
+            if (grant)
+            {
+                var session = execution.GrantTranslationSession(TimeSpan.FromHours(5));
+                try { System.Windows.Clipboard.SetText(session); }
+                catch { execution.RevokeAll(); throw; }
+                Message = "本任务的普通译文写入授权已复制，有效期五小时。请将它设为 Agent 进程的 RLS_AGENT_SESSION。";
+            }
+            else
+            {
+                execution.RevokeAll();
+                Message = "本任务的所有普通译文写入授权已撤销。";
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.IO.IOException or UnauthorizedAccessException or System.Runtime.InteropServices.ExternalException)
+        { Message = ex.Message; }
+    }
 
     private void Invalidate()
     {
@@ -95,7 +127,12 @@ public sealed class AgentDocument : WorkspaceMainContentViewModelBase
             }
             else
             {
-                var review = await Task.Run(() => new AgentJob(AgentJob.DefaultRegistry, Guid.Parse(job)).Review(snapshot, resultPath, false, token), token);
+                var review = await Task.Run(() =>
+                {
+                    var registered = new AgentJob(AgentJob.DefaultRegistry, Guid.Parse(job));
+                    return string.IsNullOrWhiteSpace(resultPath) ? registered.PreviewSubmitted(snapshot, token)
+                        : registered.Review(snapshot, resultPath, false, token);
+                }, token);
                 if (!ReferenceEquals(sessionSnapshot, _session.Snapshot) || Job != job || Results != resultPath) return;
                 if (review.Errors.Count > 0) Message = string.Join(Environment.NewLine, review.Errors.Take(20));
                 else

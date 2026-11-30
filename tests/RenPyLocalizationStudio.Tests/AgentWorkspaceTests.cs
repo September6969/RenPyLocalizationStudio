@@ -24,6 +24,44 @@ public sealed class AgentWorkspaceTests
             e "已有 [name]"
         """;
 
+    [Fact]
+    public async Task AuthorizedTranslationUsesWriterAndRollbackPreservesLaterEdits()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl, true, "\r\n");
+        var original = await File.ReadAllBytesAsync(project.TlPath);
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var output = Directory.CreateTempSubdirectory();
+        try
+        {
+            var registry = Path.Combine(output.FullName, "state");
+            var manifest = AgentPackage.Export(snapshot, Path.Combine(output.FullName, "job"), registry, 6000, false, "en", default);
+            var job = new AgentJob(registry, manifest.JobId);
+            var item = AgentContext.Batches(snapshot, 6000, false, default).Single().Targets.Single();
+            var data = new AgentResult(manifest.JobId, "schinese", 1, item.Key, "你好 [name]！", "普通译文");
+            using var stream = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(data, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            Assert.Empty(job.Review(snapshot, stream, true, default).Errors);
+            var execution = new AgentExecution(job);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => execution.ApplyAsync(snapshot, null, default));
+            var grant = execution.GrantTranslationSession(TimeSpan.FromMinutes(2));
+            using (RenPyLocalizationStudio.Core.Services.ProjectWriteCoordination.MarkEditing(new(project.Root)))
+                await Assert.ThrowsAsync<IOException>(() => execution.ApplyAsync(snapshot, grant, default));
+            var applied = await execution.ApplyAsync(snapshot, grant, default);
+            Assert.Equal("applied", Assert.Single(applied.Files).State);
+            var changed = await File.ReadAllBytesAsync(project.TlPath);
+            await File.AppendAllTextAsync(project.TlPath, "\r\n# 人工补充\r\n");
+            var conflict = await execution.RollbackAsync(snapshot, applied.Operation, grant, true, default);
+            Assert.Equal("conflict", Assert.Single(conflict.Files).State);
+            Assert.Contains("人工补充", await File.ReadAllTextAsync(project.TlPath));
+            await File.WriteAllBytesAsync(project.TlPath, changed);
+            var rollback = await execution.RollbackAsync(snapshot, applied.Operation, grant, true, default);
+            Assert.Equal("rolled_back", Assert.Single(rollback.Files).State);
+            Assert.Equal(original, await File.ReadAllBytesAsync(project.TlPath));
+            execution.RevokeAll();
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => execution.ApplyAsync(snapshot, grant, default));
+        }
+        finally { output.Delete(true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -83,7 +121,7 @@ public sealed class AgentWorkspaceTests
             Input(result);
             Assert.Empty(job.Review(snapshot, path, true, default).Errors);
             Assert.Empty(new AgentJob(registry, manifest.JobId).Review(snapshot, path, true, default).Errors);
-            Assert.Single(Directory.GetFiles(Path.Combine(registry, manifest.JobId.ToString("N"), "submissions")));
+            Assert.Single(job.Revisions(true));
             Assert.Equal("", snapshot.TranslationUnits.First().TranslationText);
             snapshot.TranslationUnits.First().TranslationText = "人工编辑";
             Assert.NotEmpty(job.Review(snapshot, path, true, default).Errors);

@@ -186,6 +186,8 @@ public sealed class ReplacementRuleService : IReplacementRuleService
         var rules = request.Rules.Where(x => x.Enabled).OrderBy(x => x.Order).ToArray();
         foreach (var rule in rules.Where(x => string.IsNullOrEmpty(x.Source))) diagnostics.Add(PatchDiagnostic("REPLACE_EMPTY_SOURCE", "替换源文本不能为空。"));
         foreach (var group in rules.GroupBy(x => x.Source, StringComparer.Ordinal).Where(x => x.Count() > 1)) diagnostics.Add(PatchDiagnostic("REPLACE_DUPLICATE", $"源文本存在多条规则：{group.Key}"));
+        if (request.Rules.GroupBy(rule => rule.Id).Any(group => group.Count() > 1))
+            return OperationResult<ReplacementValidationSummary>.Failure(PatchDiagnostic("REPLACE_DUPLICATE_ID", "规则标识重复。", DiagnosticSeverity.Error));
         var edges = rules.ToDictionary(rule => rule.Id, _ => new List<Guid>());
         foreach (var rule in rules)
         {
