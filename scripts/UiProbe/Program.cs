@@ -12,6 +12,7 @@ using RenPyLocalizationStudio.App.Services;
 using RenPyLocalizationStudio.App.ViewModels;
 using RenPyLocalizationStudio.App.Views;
 using RenPyLocalizationStudio.Core;
+using RenPyLocalizationStudio.Core.Agent;
 using RenPyLocalizationStudio.Core.Services;
 
 internal static class Program
@@ -30,7 +31,9 @@ internal static class Program
         app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/RenPyLocalizationStudio;component/Themes/WorkspaceTemplates.xaml") });
         var fs = new FileSystemService();
         var saves = new Saves();
-        var session = new ProjectSessionViewModel(new Analysis(), new ProjectCatalogService(fs), saves, new Dialog(), new Confirmation(), new AppSettingsStore(Path.Combine(OutputDirectory, "settings.json")), new Theme(), new TaskCenterViewModel());
+        var session = new ProjectSessionViewModel(new Analysis(), new ProjectCatalogService(fs), saves, new Dialog(), new Confirmation(),
+            new AppSettingsStore(Path.Combine(OutputDirectory, "settings.json")), new Theme(), new TaskCenterViewModel(),
+            agentRegistry: new AgentJobRegistry(Path.Combine(OutputDirectory, "agent-registry")));
         using var workspace = new TranslationWorkspaceViewModel(session, new Preview());
         var view = new TranslationMainView { DataContext = workspace.Main };
         var sidebar = new TranslationSidebarView { DataContext = workspace.Sidebar };
@@ -78,6 +81,22 @@ internal static class Program
         var diagnostics = new DiagnosticsWorkspaceViewModel(session, messenger);
         using var main = new MainViewModel(session, session.Tasks, theme, coordinator, messenger, workspace, tl, extra, patch, archive, diagnostics);
         var window = new MainWindow(main);
+        main.CurrentWorkspace = main.Workspaces.Single(item => item.Id == "agent");
+        foreach (var width in new[] { 720, 1500 })
+        {
+            typeof(MainWindow).GetMethod("UpdateResponsiveLayout", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(window, [(double)width]);
+            Render((FrameworkElement)window.Content, $"agent-{width}", width);
+            if (!Descendants<Button>((FrameworkElement)window.Content).Any(button => button.Content as string == "导出任务" && button.Command is not null))
+                throw new Exception("Agent 导出命令未接线。");
+        }
+        using (var appearance = new ThemeService())
+        {
+            appearance.SetLight(true);
+            Render((FrameworkElement)window.Content, "agent-light", 1500);
+            appearance.SetLight(false);
+        }
+        VerifyAgentReview();
+        main.CurrentWorkspace = workspace;
         workspace.SearchText = "";
         workspace.SelectedItem = workspace.VisibleItems.First();
         foreach (var width in new[] { 720, 900, 1180, 1500 })
@@ -293,6 +312,119 @@ internal static class Program
         Console.WriteLine("Full windows at 720/900/1180/1500 rendered; placeholder button, undo, Ctrl+F, Ctrl+S, busy guard, F8 and shortcut scope verified.");
     }
 
+    private static void VerifyAgentReview()
+    {
+        var trial = Directory.CreateTempSubdirectory("rls-ui-agent-");
+        string? jobDirectory = null;
+        try
+        {
+            var fixture = Path.GetFullPath("tests/Fixtures/AgentProject");
+            var project = Path.Combine(trial.FullName, "project");
+            foreach (var file in Directory.EnumerateFiles(fixture, "*.rpy", SearchOption.AllDirectories))
+            {
+                var copy = Path.Combine(project, Path.GetRelativePath(fixture, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+                File.Copy(file, copy);
+            }
+            var fs = new FileSystemService();
+            // 使用隔离的任务登记目录，避免探针写入真实用户的任务记录；App 与 Core 共用同一目录。
+            var registry = new AgentJobRegistry(Path.Combine(trial.FullName, "registry"));
+            var dialog = new Dialog();
+            var session = new ProjectSessionViewModel(new ProjectAnalysisService(fs), new ProjectCatalogService(fs), new ProjectWriter(fs),
+                dialog, new Confirmation(), new AppSettingsStore(Path.Combine(trial.FullName, "settings.json")), new Theme(), new TaskCenterViewModel(),
+                agentRegistry: registry)
+            { ProjectPath = project, Language = "schinese" };
+            Wait(session.AnalyzeAsync());
+            using var translation = new TranslationWorkspaceViewModel(session);
+            var agent = new AgentDocument(session, translation) { Destination = Path.Combine(trial.FullName, "package") };
+            var host = new ContentControl { Content = agent };
+            Render(host, "agent-new-task", 900);
+            void Click(string label)
+            {
+                var button = Descendants<Button>(host).Single(b => b.Content as string == label);
+                var command = (CommunityToolkit.Mvvm.Input.IAsyncRelayCommand)button.Command;
+                command.Execute(null);
+                Wait(command.ExecutionTask!);
+            }
+            Click("导出任务");
+            if (!Guid.TryParse(agent.Job, out var id)) throw new Exception("导出失败：" + session.Tasks.StatusMessage);
+            jobDirectory = Path.Combine(registry.Directory, id.ToString("N"));
+            if (session.ActiveAgentJob?.Manifest.JobId != id) throw new Exception($"导出后未绑定当前任务，保存无法对账到应用记录。任务={id:N}，绑定={session.ActiveAgentJob?.Manifest.JobId:N}，登记={jobDirectory}，状态={session.Tasks.StatusMessage}");
+            var batch = RenPyLocalizationStudio.Core.Agent.AgentContext.Batches(session.Snapshot!, 6000, false, default).First();
+            var target = batch.Targets[0];
+            var result = new RenPyLocalizationStudio.Core.Agent.AgentResult(id, "schinese", batch.Number, target.Key, "试译 " + target.Original, "核对剧情语境");
+            agent.Results = Path.Combine(trial.FullName, "result.jsonl");
+            File.WriteAllText(agent.Results, System.Text.Json.JsonSerializer.Serialize(result, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
+            Click("校验并预览");
+            Render(host, "agent-review-populated", 1080);
+            if (agent.Changes.Count != 1) throw new Exception("审阅差异数量不正确：" + agent.Message);
+            Click("接受全部");
+            if (!session.HasUnsavedChanges) throw new Exception("接受提案未更新译文：" + agent.Message);
+            // 接受后：共享应用记录记为“已接受待保存”，且尚未写入磁盘。
+            var accepted = registry.Jobs(session.Snapshot!).Single().Applications();
+            if (accepted.Count != 1 || accepted[0].State != RenPyLocalizationStudio.Core.Agent.AgentApplicationState.Accepted)
+                throw new Exception("接受后应用记录不是已接受待保存：" + string.Join(",", accepted.Select(a => a.State)));
+            Wait(session.SaveAsync(false));
+            if (!Directory.EnumerateFiles(project, "*.rpy", SearchOption.AllDirectories).Any(file => File.ReadAllText(file).Contains("试译")))
+                throw new Exception("桌面保存未回填夹具");
+            // 保存后：逐文件结果推进为“已应用”，并可从“总览与记录”的应用记录视图读取。
+            var applied = registry.Jobs(session.Snapshot!).Single().Applications();
+            if (applied.Count != 1 || applied[0].State != RenPyLocalizationStudio.Core.Agent.AgentApplicationState.Applied)
+                throw new Exception("保存后应用记录未推进为已应用：" + string.Join(",", applied.Select(a => a.State)));
+            agent.ApplicationFilter = null;
+            Wait(agent.RefreshApplicationsForProbe());
+            if (agent.Applications.Count != 1) throw new Exception("应用记录视图为空");
+            if (agent.ApplicationSummary.Length == 0) throw new Exception("应用记录汇总为空");
+
+            // 模拟任务包带回第二批译文、补丁和术语。桌面导入后仍由用户审阅。
+            var next = batch.Targets[1];
+            var json = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+            void WriteMember(string name, string value)
+            {
+                var path = Path.Combine(agent.Destination, name);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, value);
+            }
+
+            var nextResult = new AgentResult(id, "schinese", batch.Number, next.Key, "第二批 " + next.Original, "核对第二处剧本");
+            WriteMember("translation/results/next.jsonl", System.Text.Json.JsonSerializer.Serialize(nextResult, json));
+            WriteMember("patches/proposed/default.json", """{"patch":{"kind":"DefaultLanguage","reason":"保留目标语言"}}""");
+            var source = session.Snapshot!.Sources.Single(file => file.RelativePath.EndsWith("script.rpy", StringComparison.Ordinal));
+            var memory = new AgentMemoryProposalFile([new MemoryProposal(MemoryKind.Glossary, "Ember", "余烬", "角色名见人物定义", source.RelativePath, 1)]);
+            WriteMember("memory/proposals/glossary.json", System.Text.Json.JsonSerializer.Serialize(memory, json));
+            WriteMember("reports/broken.json", "{");
+            var patchFile = Path.Combine(project, "game", "tl", "schinese", "zzz.rpy");
+            var originalPatch = File.ReadAllBytes(patchFile);
+            var archive = Path.Combine(trial.FullName, "result.zip");
+            System.IO.Compression.ZipFile.CreateFromDirectory(agent.Destination, archive);
+            dialog.AgentPackagePath = archive;
+            Click("选择 ZIP / JSONL");
+            if (agent.ImportOutcome is not { Accepted: 3, Rejected: 1 })
+                throw new Exception("ZIP 混合结果登记失败：" + agent.Message + " " + string.Join("; ", agent.ImportOutcome?.Errors ?? []));
+            if (!File.ReadAllBytes(patchFile).SequenceEqual(originalPatch) || session.HasUnsavedChanges)
+                throw new Exception("离线导入自行应用了未审阅的成果");
+
+            dialog.AgentPackageDirectory = agent.Destination;
+            Click("选择文件夹");
+            if (agent.ImportOutcome?.Package != agent.Destination)
+                throw new Exception("ZIP 导入后无法从同一控件选择文件夹：" + agent.Message);
+            agent.Results = "";
+            Click("校验并预览");
+            if (agent.Changes.Count != 1 || agent.Changes[0].Key != next.Key)
+                throw new Exception("第二批预览错误：" + agent.Message);
+            Click("接受全部");
+            Wait(session.SaveAsync(false));
+            if (registry.Jobs(session.Snapshot!).Single().Applications().Count(a => a.State == AgentApplicationState.Applied) != 2)
+                throw new Exception("离线第二批译文尚未对账");
+            Console.WriteLine("Verified mixed ZIP/folder import, explicit review, and two-batch desktop save.");
+        }
+        finally
+        {
+            trial.Delete(true);
+            if (jobDirectory != null && Directory.Exists(jobDirectory)) Directory.Delete(jobDirectory, true);
+        }
+    }
+
     private static void Wait(Task task)
     {
         var frame = new System.Windows.Threading.DispatcherFrame();
@@ -304,7 +436,7 @@ internal static class Program
     private static void Render(FrameworkElement element, string name, int width)
     {
         if (element is Panel panel && panel.Background is null)
-            panel.Background = (Brush)Application.Current.Resources["BackgroundLevel0"];
+            panel.SetResourceReference(Panel.BackgroundProperty, "BackgroundLevel0");
         TextOptions.SetTextRenderingMode(element, TextRenderingMode.Grayscale);
         element.Measure(new Size(width, 650));
         element.Arrange(new Rect(0, 0, width, 650));
@@ -360,9 +492,12 @@ internal static class Program
                 var entry = new SharedStringEntry { OldText = text, Language = request.Language };
                 snapshot.SharedStrings.Add(entry);
             }
+            var fixturePath = Path.Combine(OutputDirectory, "fixture.rpy");
+            File.WriteAllBytes(fixturePath, []);
             var doc = new TlDocument
             {
-                File = new Utf8TextFile { FullPath = Path.Combine(OutputDirectory, "fixture.rpy"), Text = "", HasBom = false, NewLine = "\n", HasFinalNewLine = true, Sha256 = "" },
+                File = new Utf8TextFile { FullPath = fixturePath, Text = "", HasBom = false, NewLine = "\n", HasFinalNewLine = false,
+                    Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData([])) },
                 RelativePath = "chapter1.rpy",
                 Language = request.Language
             };
@@ -411,6 +546,10 @@ internal static class Program
     {
         public string? SelectProjectFolder(string? path) => null;
         public string? SelectSdkExecutable(string? path) => null;
+        public string? AgentPackagePath { get; set; }
+        public string? AgentPackageDirectory { get; set; }
+        public string? SelectAgentPackage(string? path) => AgentPackagePath;
+        public string? SelectAgentPackageFolder(string? path) => AgentPackageDirectory;
     }
     private sealed class Confirmation : IConfirmationService
     {

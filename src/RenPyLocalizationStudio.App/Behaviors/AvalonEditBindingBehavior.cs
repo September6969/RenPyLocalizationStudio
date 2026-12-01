@@ -81,6 +81,17 @@ public static class AvalonEditBindingBehavior
         state.IsUpdating = true;
         editor.SetCurrentValue(BindableTextProperty, editor.Text);
         state.IsUpdating = false;
+        var binding = editor.GetBindingExpression(BindableTextProperty);
+        if (binding?.ResolvedSource is TranslationInspectorViewModel inspector && editor.Text != inspector.TranslationText)
+        {
+            // 拒绝的编辑在当前文档变更结束后恢复，避免在 AvalonEdit 通知中再次修改文档。
+            editor.Dispatcher.BeginInvoke(DispatcherPriority.DataBind, () =>
+            {
+                if (!ReferenceEquals(editor.GetBindingExpression(BindableTextProperty), binding)) return;
+                binding.UpdateTarget();
+                SyncFromViewModel(editor, inspector.TranslationText, clearUndo: true);
+            });
+        }
     }
 
     private static void OnBindableTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

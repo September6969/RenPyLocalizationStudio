@@ -38,7 +38,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
         _taskCoordinator = taskCoordinator;
         _messenger = messenger;
         TranslationWorkspace = translation;
-        Workspaces = [translation, tl, extra, patch, archive, diagnostics];
+        Workspaces = [translation, new AgentWorkspaceViewModel(session, translation), tl, extra, patch, archive, diagnostics];
         _currentWorkspace = translation;
         _accentColor = theme.AccentColor;
         _accentPreviewBrush = CreateAccentBrush(_accentColor);
@@ -100,6 +100,8 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
         if (_disposed) return;
         _disposed = true;
         Session.PropertyChanged -= OnSessionPropertyChanged;
+        Session.StopExternalChangeWatch();
+        Session.EndTranslationEdit();
         TranslationWorkspace.PositionChanged -= OnTranslationPositionChanged;
         _messenger.UnregisterAll(this);
         TranslationWorkspace.Dispose();
@@ -126,7 +128,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
     private void OnSessionPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
         if (args.PropertyName == nameof(ProjectSessionViewModel.ProjectName)) OnPropertyChanged(nameof(WindowTitle));
-        if (args.PropertyName is nameof(ProjectSessionViewModel.AutoSaveEnabled) or nameof(ProjectSessionViewModel.UiLayout) &&
+        if (args.PropertyName is nameof(ProjectSessionViewModel.AutoSaveEnabled) or nameof(ProjectSessionViewModel.UiLayout) or nameof(ProjectSessionViewModel.LightAppearance) &&
             !string.IsNullOrWhiteSpace(Session.ProjectPath))
             ScheduleSettingsPersistence();
     }
@@ -149,6 +151,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
 
     private async Task<bool> ShutdownCoreAsync(CancellationToken cancellationToken)
     {
+        Session.StopExternalChangeWatch();
         await Tasks.CancelAndWaitAsync(cancellationToken);
         Session.UpdateLastTranslationPosition(
             TranslationWorkspace.SelectedItem?.Key ?? TranslationWorkspace.ScrollAnchor?.ItemId,

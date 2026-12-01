@@ -261,20 +261,26 @@ public sealed partial class TranslationWorkspaceViewModel
             if (!choices.TryGetValue(row.Key, out var choice) || choice == MergeChoice.Unresolved || !Enum.IsDefined(choice) || choice == MergeChoice.Local && !row.AllowLocal)
                 throw new InvalidOperationException("请为每条差异选择可用的保留版本。");
         }
-        var diskCheck = await new ProjectAnalysisService(new FileSystemService()).ExecuteAsync(new(_comparisonDisk.ProjectRoot, _comparisonDisk.Language), _session.Tasks.CreateProgress(), token);
-        static string[] Manifest(ProjectSnapshot snapshot) => snapshot.Sources.Select(d => d.File).Concat(snapshot.TlDocuments.Select(d => d.File))
-            .Select(file => file.FullPath.ToUpperInvariant() + ":" + file.Sha256).Order(StringComparer.Ordinal).ToArray();
-        if (!diskCheck.IsSuccess || diskCheck.Value is null || diskCheck.Value.Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error && d.Category is DiagnosticCategory.FileSystem or DiagnosticCategory.Encoding or DiagnosticCategory.Parsing or DiagnosticCategory.Security) || !Manifest(_comparisonDisk).SequenceEqual(Manifest(diskCheck.Value)))
-            throw new InvalidOperationException("磁盘文件再次变化（包括新增或删除），请重新对比。");
-        token.ThrowIfCancellationRequested();
-        if (!ReferenceEquals(_comparisonLocal, _session.Snapshot) || _comparisonVersion != _editVersion || _session.Tasks.IsBusy ||
-            !TranslationReadSnapshot.Matches(_comparisonCapture, ExternalTranslationMerge.Capture(_session.Snapshot!)))
-            throw new InvalidOperationException("本地状态已变化，请重新对比。");
-        foreach (var row in _comparisonRows.Where(r => choices[r.Key] == MergeChoice.Local)) SetEntryTranslation(row.Disk!, row.Local!.Translation);
-        RememberWorkspaceState();
-        var merged = _comparisonDisk;
-        _comparisonDisk = null; _comparisonRows = null;
-        _session.AdoptComparedSnapshot(merged);
-        _session.Tasks.StatusMessage = "已载入磁盘版本并保留选定的本地译文，尚未写入文件。请核对后保存。";
+        if (!_session.TryBeginTranslationEdit(mergingExternalChanges: true))
+            throw new InvalidOperationException(_session.Tasks.StatusMessage);
+        try
+        {
+            var diskCheck = await new ProjectAnalysisService(new FileSystemService()).ExecuteAsync(new(_comparisonDisk.ProjectRoot, _comparisonDisk.Language), _session.Tasks.CreateProgress(), token);
+            static string[] Manifest(ProjectSnapshot snapshot) => snapshot.Sources.Select(d => d.File).Concat(snapshot.TlDocuments.Select(d => d.File))
+                .Select(file => file.FullPath.ToUpperInvariant() + ":" + file.Sha256).Order(StringComparer.Ordinal).ToArray();
+            if (!diskCheck.IsSuccess || diskCheck.Value is null || diskCheck.Value.Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error && d.Category is DiagnosticCategory.FileSystem or DiagnosticCategory.Encoding or DiagnosticCategory.Parsing or DiagnosticCategory.Security) || !Manifest(_comparisonDisk).SequenceEqual(Manifest(diskCheck.Value)))
+                throw new InvalidOperationException("磁盘文件再次变化（包括新增或删除），请重新对比。");
+            token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(_comparisonLocal, _session.Snapshot) || _comparisonVersion != _editVersion || _session.Tasks.IsBusy ||
+                !TranslationReadSnapshot.Matches(_comparisonCapture, ExternalTranslationMerge.Capture(_session.Snapshot!)))
+                throw new InvalidOperationException("本地状态已变化，请重新对比。");
+            foreach (var row in _comparisonRows.Where(r => choices[r.Key] == MergeChoice.Local)) SetEntryTranslation(row.Disk!, row.Local!.Translation);
+            RememberWorkspaceState();
+            var merged = _comparisonDisk;
+            _comparisonDisk = null; _comparisonRows = null;
+            _session.AdoptComparedSnapshot(merged);
+            _session.Tasks.StatusMessage = "已载入磁盘版本并保留选定的本地译文，尚未写入文件。请核对后保存。";
+        }
+        finally { _session.NotifyTranslationDirtiness(); }
     }
 }
