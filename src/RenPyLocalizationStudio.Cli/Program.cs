@@ -16,6 +16,7 @@ const string help = """
     rls patch read PROJECT LANGUAGE
     rls patch preview PROJECT LANGUAGE PROPOSAL.json
     rls patch propose PROJECT LANGUAGE JOB PROPOSAL.json
+    rls patch refresh PROJECT LANGUAGE JOB PROPOSAL_ID
     rls patch apply PROJECT LANGUAGE JOB PROPOSAL_ID [--execute]
     rls patch list JOB
     rls glossary list PROJECT LANGUAGE
@@ -163,7 +164,7 @@ try
         var analyze = arguments is ["analyze" or "lint", _, _];
         var projectTool = arguments is ["source", "search" or "read", _, _, _] or ["extra", "scan", _, _]
             or ["replace", "list", _, _] or ["replace", "validate", _, _, _] or ["patch", "read", _, _] or ["patch", "preview", _, _, _]
-            or ["patch", "propose" or "apply", _, _, _, _] or ["glossary", "list", _, _]
+            or ["patch", "propose" or "refresh" or "apply", _, _, _, _] or ["glossary", "list", _, _]
             or ["glossary" or "extra" or "replace", "propose", _, _, _, _];
         var review = arguments is ["agent", "validate" or "submit" or "import" or "import-complete", _, _, _, _];
         var changes = arguments is ["changes", "preview" or "apply", _, _, _] or ["changes", "rollback", _, _, _, _];
@@ -200,10 +201,11 @@ try
             output = validation;
             if (!validation.IsSuccess) exitCode = 3;
         }
-        else if (arguments is ["patch", "propose" or "apply", _, _, var patchTask, var input])
+        else if (arguments is ["patch", "propose" or "refresh" or "apply", _, _, var patchTask, var input])
         {
             var execution = new AgentExecution(new AgentJob(registry, Guid.Parse(patchTask)));
             if (arguments[1] == "propose") output = await execution.ProposePatchAsync(snapshot, ReadInput<AgentPatchInput>(input), cancel.Token);
+            else if (arguments[1] == "refresh") output = await execution.RefreshPatchProposalAsync(snapshot, input, cancel.Token);
             else if (execute)
             {
                 var report = await execution.ApplyPatchAsync(snapshot, input, Environment.GetEnvironmentVariable("RLS_AGENT_SESSION"), cancel.Token);

@@ -17,6 +17,7 @@ public sealed partial class AgentDocument
     public string ImportPath { get => _importPath; set => SetProperty(ref _importPath, value); }
     public AgentImportOutcome? ImportOutcome { get => _import; private set => SetProperty(ref _import, value); }
     public IAsyncRelayCommand ChooseImportCommand { get; }
+    public IAsyncRelayCommand ChooseImportFolderCommand { get; }
     public IAsyncRelayCommand ImportCommand { get; }
     public IReadOnlyList<string> Modes { get; } = ["只读", "半自动", "高度自主"];
     public int ModeIndex { get; set; } = 1;
@@ -29,14 +30,13 @@ public sealed partial class AgentDocument
     public IReadOnlyList<string> PatchIds { get => _patchIds; private set => SetProperty(ref _patchIds, value); }
     public IAsyncRelayCommand RefreshPatchesCommand { get; }
     public IAsyncRelayCommand InspectPatchCommand { get; }
+    public IAsyncRelayCommand RefreshPatchPreviewCommand { get; }
     public IAsyncRelayCommand ApplyPatchCommand { get; }
 
     /// <summary>选择离线任务文件夹、ZIP 或结果 JSONL；导入后合法条目进入待审核，损坏条目仅记录在结果中。</summary>
-    private Task ChooseImportAsync()
+    private Task ChooseImportAsync(bool folder)
     {
-        var selected = Directory.Exists(ImportPath) || ImportPath.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)
-            ? _session.FileDialog.SelectResultsFile(ImportPath)
-            : _session.FileDialog.SelectAgentPackage(ImportPath);
+        var selected = folder ? _session.FileDialog.SelectAgentPackageFolder(ImportPath) : _session.FileDialog.SelectAgentPackage(ImportPath);
         if (selected is null) return Task.CompletedTask;
         ImportPath = selected;
         // 选择 ZIP/文件夹后立即导入；选择单个 JSONL 时只填写路径，由用户点击“导入”再预览，避免误提交。
@@ -93,13 +93,22 @@ public sealed partial class AgentDocument
         Message = ids.Count == 0 ? "本任务暂无补丁提案。" : $"本任务有 {ids.Count} 项补丁提案。";
     });
 
-    private Task InspectPatchAsync() => _session.Tasks.RunAsync("正在生成补丁差异", async token =>
+    private Task InspectPatchAsync(bool refresh) => _session.Tasks.RunAsync("正在生成补丁差异", async token =>
     {
         var snapshot = _session.Snapshot ?? throw new InvalidOperationException("请先分析项目。");
         var execution = CurrentExecution(snapshot);
         var id = PatchId ?? throw new InvalidOperationException("请选择补丁提案。");
-        var change = await execution.PreviewPatchAsync(snapshot, id, token);
-        if (id == PatchId && snapshot == _session.Snapshot) PatchChange = change;
+        var job = Job;
+        var change = refresh ? await execution.RefreshPatchProposalAsync(snapshot, id, token)
+            : await execution.PreviewPatchAsync(snapshot, id, token);
+        if (id != PatchId || snapshot != _session.Snapshot || job != Job) return;
+        if (refresh)
+        {
+            if (!PatchIds.Contains(change.Id, StringComparer.Ordinal)) PatchIds = [.. PatchIds, change.Id];
+            PatchId = change.Id;
+            Message = "差异已按当前文件重新生成，请审阅。";
+        }
+        PatchChange = change;
     });
 
     private async Task ApplyPatchAsync()

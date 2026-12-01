@@ -141,6 +141,13 @@ public sealed partial class AgentExecution
         return new(id, proposal, diff);
     }
 
+    /// <summary>用当前项目重新生成明确待审阅的提案，旧预览及其审批历史保留。</summary>
+    public Task<AgentPatchChange> RefreshPatchProposalAsync(ProjectSnapshot snapshot, string id, CancellationToken token)
+    {
+        using var db = Open();
+        return ProposePatchAsync(snapshot, ReadPatchProposal(db, id), token);
+    }
+
     public Task<AgentExecutionReport> ApplyPatchAsync(ProjectSnapshot snapshot, string id, string? session, CancellationToken token) =>
         ApplyPatchCoreAsync(snapshot, id, session, false, token);
 

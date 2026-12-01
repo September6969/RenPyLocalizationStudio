@@ -29,8 +29,8 @@ public interface IFileDialogService
     string? SelectSdkExecutable(string? initialPath);
     /// <summary>选择离线 Agent 任务文件夹或 ZIP 包；默认实现返回空，测试替身可覆盖。</summary>
     string? SelectAgentPackage(string? initialPath) => null;
-    /// <summary>选择离线结果 JSONL 文件；默认实现返回空。</summary>
-    string? SelectResultsFile(string? initialPath) => null;
+    /// <summary>选择解压后的 Agent 任务包文件夹。</summary>
+    string? SelectAgentPackageFolder(string? initialPath) => null;
 }
 
 public interface IConfirmationService
@@ -61,33 +61,28 @@ public sealed class FileDialogService : IFileDialogService
 
     public string? SelectAgentPackage(string? initialPath)
     {
-        // 先选 ZIP，取消后再选文件夹：离线交付两种形态都可能出现。
-        var zip = new OpenFileDialog
+        var dialog = new OpenFileDialog
         {
-            Title = "选择 Agent 任务包 ZIP（如要选择解压后的文件夹，请点取消后选择文件夹）",
-            Filter = "Agent 任务包 (*.zip)|*.zip",
-            InitialDirectory = Directory.Exists(initialPath) ? initialPath : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+            Title = "选择 Agent 结果包或 JSONL",
+            Filter = "Agent 任务包或 JSONL (*.zip;*.jsonl)|*.zip;*.jsonl",
+            InitialDirectory = AgentImportDirectory(initialPath)
         };
-        if (zip.ShowDialog() == true) return zip.FileName;
+        return dialog.ShowDialog() == true ? dialog.FileName : null;
+    }
+
+    public string? SelectAgentPackageFolder(string? initialPath)
+    {
         var folder = new OpenFolderDialog
         {
             Title = "选择解压后的 Agent 任务包文件夹",
-            InitialDirectory = Directory.Exists(initialPath) ? initialPath : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+            InitialDirectory = AgentImportDirectory(initialPath)
         };
         return folder.ShowDialog() == true ? folder.FolderName : null;
     }
 
-    public string? SelectResultsFile(string? initialPath)
-    {
-        var dialog = new OpenFileDialog
-        {
-            Title = "选择 Agent 结果 JSONL",
-            Filter = "JSON Lines (*.jsonl)|*.jsonl|所有文件 (*.*)|*.*",
-            InitialDirectory = File.Exists(initialPath) ? Path.GetDirectoryName(initialPath)! :
-                Directory.Exists(initialPath) ? initialPath : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
-        };
-        return dialog.ShowDialog() == true ? dialog.FileName : null;
-    }
+    private static string AgentImportDirectory(string? path) =>
+        File.Exists(path) ? Path.GetDirectoryName(path)! : Directory.Exists(path) ? path :
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
     public string? SelectSdkExecutable(string? initialPath)
     {

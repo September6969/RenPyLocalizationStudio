@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text.Json;
 using RenPyLocalizationStudio.Core.Agent;
+using RenPyLocalizationStudio.Core.Services;
 
 namespace RenPyLocalizationStudio.Tests;
 
@@ -271,6 +272,33 @@ public sealed class AgentWorkspaceTests
             Assert.Throws<InvalidDataException>(() => job.Review(changed, path, true, default));
         }
         finally { output.Delete(true); }
+    }
+
+    [Fact]
+    public async Task CanRefreshIndependentPatchAfterFirstProposalChangesSameFile()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl);
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var trial = Directory.CreateTempSubdirectory();
+        try
+        {
+            var registry = Path.Combine(trial.FullName, "registry");
+            var manifest = AgentPackage.Export(snapshot, Path.Combine(trial.FullName, "job"), registry, 6000, false, "en", default);
+            var execution = new AgentExecution(new AgentJob(registry, manifest.JobId));
+            var first = await execution.ProposePatchAsync(snapshot, new(PatchModuleKind.DefaultLanguage, null, null, null, "默认语言"), default);
+            var second = await execution.ProposePatchAsync(snapshot, new(PatchModuleKind.PreferencesLanguage, "简体中文", null, null, "语言选择"), default);
+            var applied = await execution.ApplyHumanReviewedPatchAsync(snapshot, first.Id, default);
+            Assert.Equal("applied", Assert.Single(applied.Files).State);
+            await Assert.ThrowsAsync<InvalidDataException>(() => execution.PreviewPatchAsync(snapshot, second.Id, default));
+            var refreshed = await execution.RefreshPatchProposalAsync(snapshot, second.Id, default);
+            Assert.NotEqual(second.Id, refreshed.Id);
+            var followup = await execution.ApplyHumanReviewedPatchAsync(snapshot, refreshed.Id, default);
+            Assert.Equal("applied", Assert.Single(followup.Files).State);
+            var patch = await File.ReadAllTextAsync(Path.Combine(Path.GetDirectoryName(project.TlPath)!, "zzz.rpy"));
+            Assert.Contains("RLS-ZZZ-BEGIN DEFAULTLANGUAGE", patch);
+            Assert.Contains("RLS-ZZZ-BEGIN PREFERENCESLANGUAGE", patch);
+        }
+        finally { trial.Delete(true); }
     }
 
     [Fact]

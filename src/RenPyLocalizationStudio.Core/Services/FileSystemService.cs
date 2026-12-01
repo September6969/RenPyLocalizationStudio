@@ -332,6 +332,12 @@ public sealed class FileSystemService : IFileSystemService
                     SuggestedAction: "重新生成预览后再执行。"));
 
             progress.Report(ToolOperationProgress.Create(ToolOperationStage.Writing, "正在重命名", relativePath: source.Value.RelativePath));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (ProjectWriteCoordination.IsAgentCommit)
+            {
+                ProjectWriteCoordination.CheckWritePath(source.Value.FullPath);
+                ProjectWriteCoordination.CheckWritePath(target.Value.FullPath);
+            }
             Directory.CreateDirectory(Path.GetDirectoryName(target.Value.FullPath)!);
             File.Move(source.Value.FullPath, target.Value.FullPath);
             return OperationResult<FileMoveSummary>.Success(new FileMoveSummary(source.Value.RelativePath, target.Value.RelativePath));

@@ -68,7 +68,8 @@
                 <Label Content="离线任务包（文件夹或 ZIP）" Target="{Binding ElementName=ImportPathBox}"/>
                 <WrapPanel>
                     <TextBox x:Name="ImportPathBox" Width="420" Text="{Binding ImportPath, UpdateSourceTrigger=PropertyChanged}"/>
-                    <Button Margin="6,0" Content="选择 ZIP / 文件夹 / JSONL" Command="{Binding ChooseImportCommand}"/>
+                    <Button Margin="6,0" Content="选择 ZIP / JSONL" Command="{Binding ChooseImportCommand}"/>
+                    <Button Margin="0,0,6,0" Content="选择文件夹" Command="{Binding ChooseImportFolderCommand}"/>
                     <Button Content="导入" Command="{Binding ImportCommand}"/>
                 </WrapPanel>
                 <TextBlock Text="{Binding ImportOutcome.Summary}" Margin="0,4" TextWrapping="Wrap"/>
@@ -188,6 +189,7 @@
                     <WrapPanel><Button Content="读取任务提案" Command="{Binding RefreshPatchesCommand}"/>
                         <ComboBox Width="230" ItemsSource="{Binding PatchIds}" SelectedItem="{Binding PatchId}"/>
                         <Button Content="预览差异" Command="{Binding InspectPatchCommand}"/>
+                        <Button Content="重新生成差异" Command="{Binding RefreshPatchPreviewCommand}"/>
                         <Button Content="审阅并应用" Command="{Binding ApplyPatchCommand}"/></WrapPanel>
                     <TextBlock Text="{Binding PatchChange.Proposal.Kind}" Margin="0,6"/>
                     <TextBlock Text="{Binding PatchChange.Proposal.Reason}" TextWrapping="Wrap"/>

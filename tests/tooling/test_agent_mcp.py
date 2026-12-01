@@ -44,10 +44,23 @@ def verify(cli, server, project):
             tools = request("tools/list", {})["tools"]
             names = {tool["name"] for tool in tools if tool.get("inputSchema")}
             assert {"translation_next", "source_read", "translation_submit", "patch_preview",
-                    "changes_list", "application_list", "proofread_mark"} <= names
+                    "changes_list", "application_list", "proofread_mark", "patch_refresh"} <= names
 
             def call(name, args):
                 return request("tools/call", {"name": name, "arguments": args})
+
+            # 同基线刷新保持提案 ID；新差异仍不能在无授权时应用。
+            proposed = call("patch_propose", {"proposal": {"kind": "DefaultLanguage", "reason": "刷新测试"}})
+            assert not proposed.get("isError"), proposed
+            patch_id = json.loads(proposed["content"][0]["text"])["id"]
+            refreshed = call("patch_refresh", {"id": patch_id})
+            assert not refreshed.get("isError"), refreshed
+            assert json.loads(refreshed["content"][0]["text"])["id"] == patch_id
+            cli_refresh = subprocess.check_output([
+                "dotnet", cli, "patch", "refresh", project, "schinese", manifest["jobId"], patch_id
+            ], encoding="utf-8", env=environment)
+            assert json.loads(cli_refresh)["id"] == patch_id
+            assert call("patch_apply", {"id": patch_id}).get("isError"), "重新预览不应授予写权限"
 
             batch = call("translation_next", {})
             assert not batch.get("isError"), batch

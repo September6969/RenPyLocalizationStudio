@@ -142,6 +142,10 @@ internal sealed class WorkspaceTools(JobScope scope)
     public async Task<AgentPatchChange> Propose(AgentPatchInput proposal, CancellationToken token) =>
         await new AgentExecution(scope.Job).ProposePatchAsync(await scope.ReadAsync(token), proposal, token);
 
+    [McpServerTool(Name = "patch_refresh"), Description("用当前文件重新生成已登记提案的差异，供重新审阅。")]
+    public async Task<AgentPatchChange> RefreshPatch(string id, CancellationToken token) =>
+        await new AgentExecution(scope.Job).RefreshPatchProposalAsync(await scope.ReadAsync(token), id, token);
+
     [McpServerTool(Name = "patch_apply"), Description("按具体授权应用已登记的标准模块；自定义代码由桌面界面逐项确认。")]
     public async Task<AgentExecutionReport> ApplyPatch(string id, CancellationToken token) =>
         await new AgentExecution(scope.Job).ApplyPatchAsync(await scope.ReadAsync(token), id,

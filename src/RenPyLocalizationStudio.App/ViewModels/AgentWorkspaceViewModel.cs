@@ -64,9 +64,11 @@ public sealed partial class AgentDocument : WorkspaceMainContentViewModelBase
         ConfirmMemoryCommand = new AsyncRelayCommand(ConfirmMemoryAsync);
         ProofreadCommand = new AsyncRelayCommand(ProofreadAsync);
         RefreshPatchesCommand = new AsyncRelayCommand(RefreshPatchesAsync);
-        InspectPatchCommand = new AsyncRelayCommand(InspectPatchAsync);
+        InspectPatchCommand = new AsyncRelayCommand(() => InspectPatchAsync(refresh: false));
+        RefreshPatchPreviewCommand = new AsyncRelayCommand(() => InspectPatchAsync(refresh: true));
         ApplyPatchCommand = new AsyncRelayCommand(ApplyPatchAsync);
-        ChooseImportCommand = new AsyncRelayCommand(ChooseImportAsync);
+        ChooseImportCommand = new AsyncRelayCommand(() => ChooseImportAsync(folder: false));
+        ChooseImportFolderCommand = new AsyncRelayCommand(() => ChooseImportAsync(folder: true));
         ImportCommand = new AsyncRelayCommand(ImportAsync);
         GrantCommand = new RelayCommand(() => SetGrant(true));
         RevokeCommand = new RelayCommand(() => SetGrant(false));

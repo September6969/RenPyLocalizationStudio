@@ -12,6 +12,7 @@ using RenPyLocalizationStudio.App.Services;
 using RenPyLocalizationStudio.App.ViewModels;
 using RenPyLocalizationStudio.App.Views;
 using RenPyLocalizationStudio.Core;
+using RenPyLocalizationStudio.Core.Agent;
 using RenPyLocalizationStudio.Core.Services;
 
 internal static class Program
@@ -328,8 +329,9 @@ internal static class Program
             var fs = new FileSystemService();
             // 使用隔离的任务登记目录，避免探针写入真实用户的任务记录；App 与 Core 共用同一目录。
             var registry = new AgentJobRegistry(Path.Combine(trial.FullName, "registry"));
+            var dialog = new Dialog();
             var session = new ProjectSessionViewModel(new ProjectAnalysisService(fs), new ProjectCatalogService(fs), new ProjectWriter(fs),
-                new Dialog(), new Confirmation(), new AppSettingsStore(Path.Combine(trial.FullName, "settings.json")), new Theme(), new TaskCenterViewModel(),
+                dialog, new Confirmation(), new AppSettingsStore(Path.Combine(trial.FullName, "settings.json")), new Theme(), new TaskCenterViewModel(),
                 agentRegistry: registry)
             { ProjectPath = project, Language = "schinese" };
             Wait(session.AnalyzeAsync());
@@ -373,6 +375,48 @@ internal static class Program
             Wait(agent.RefreshApplicationsForProbe());
             if (agent.Applications.Count != 1) throw new Exception("应用记录视图为空");
             if (agent.ApplicationSummary.Length == 0) throw new Exception("应用记录汇总为空");
+
+            // 模拟任务包带回第二批译文、补丁和术语。桌面导入后仍由用户审阅。
+            var next = batch.Targets[1];
+            var json = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+            void WriteMember(string name, string value)
+            {
+                var path = Path.Combine(agent.Destination, name);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, value);
+            }
+
+            var nextResult = new AgentResult(id, "schinese", batch.Number, next.Key, "第二批 " + next.Original, "核对第二处剧本");
+            WriteMember("translation/results/next.jsonl", System.Text.Json.JsonSerializer.Serialize(nextResult, json));
+            WriteMember("patches/proposed/default.json", """{"patch":{"kind":"DefaultLanguage","reason":"保留目标语言"}}""");
+            var source = session.Snapshot!.Sources.Single(file => file.RelativePath.EndsWith("script.rpy", StringComparison.Ordinal));
+            var memory = new AgentMemoryProposalFile([new MemoryProposal(MemoryKind.Glossary, "Ember", "余烬", "角色名见人物定义", source.RelativePath, 1)]);
+            WriteMember("memory/proposals/glossary.json", System.Text.Json.JsonSerializer.Serialize(memory, json));
+            WriteMember("reports/broken.json", "{");
+            var patchFile = Path.Combine(project, "game", "tl", "schinese", "zzz.rpy");
+            var originalPatch = File.ReadAllBytes(patchFile);
+            var archive = Path.Combine(trial.FullName, "result.zip");
+            System.IO.Compression.ZipFile.CreateFromDirectory(agent.Destination, archive);
+            dialog.AgentPackagePath = archive;
+            Click("选择 ZIP / JSONL");
+            if (agent.ImportOutcome is not { Accepted: 3, Rejected: 1 })
+                throw new Exception("ZIP 混合结果登记失败：" + agent.Message + " " + string.Join("; ", agent.ImportOutcome?.Errors ?? []));
+            if (!File.ReadAllBytes(patchFile).SequenceEqual(originalPatch) || session.HasUnsavedChanges)
+                throw new Exception("离线导入自行应用了未审阅的成果");
+
+            dialog.AgentPackageDirectory = agent.Destination;
+            Click("选择文件夹");
+            if (agent.ImportOutcome?.Package != agent.Destination)
+                throw new Exception("ZIP 导入后无法从同一控件选择文件夹：" + agent.Message);
+            agent.Results = "";
+            Click("校验并预览");
+            if (agent.Changes.Count != 1 || agent.Changes[0].Key != next.Key)
+                throw new Exception("第二批预览错误：" + agent.Message);
+            Click("接受全部");
+            Wait(session.SaveAsync(false));
+            if (registry.Jobs(session.Snapshot!).Single().Applications().Count(a => a.State == AgentApplicationState.Applied) != 2)
+                throw new Exception("离线第二批译文尚未对账");
+            Console.WriteLine("Verified mixed ZIP/folder import, explicit review, and two-batch desktop save.");
         }
         finally
         {
@@ -448,9 +492,12 @@ internal static class Program
                 var entry = new SharedStringEntry { OldText = text, Language = request.Language };
                 snapshot.SharedStrings.Add(entry);
             }
+            var fixturePath = Path.Combine(OutputDirectory, "fixture.rpy");
+            File.WriteAllBytes(fixturePath, []);
             var doc = new TlDocument
             {
-                File = new Utf8TextFile { FullPath = Path.Combine(OutputDirectory, "fixture.rpy"), Text = "", HasBom = false, NewLine = "\n", HasFinalNewLine = true, Sha256 = "" },
+                File = new Utf8TextFile { FullPath = fixturePath, Text = "", HasBom = false, NewLine = "\n", HasFinalNewLine = false,
+                    Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData([])) },
                 RelativePath = "chapter1.rpy",
                 Language = request.Language
             };
@@ -499,6 +546,10 @@ internal static class Program
     {
         public string? SelectProjectFolder(string? path) => null;
         public string? SelectSdkExecutable(string? path) => null;
+        public string? AgentPackagePath { get; set; }
+        public string? AgentPackageDirectory { get; set; }
+        public string? SelectAgentPackage(string? path) => AgentPackagePath;
+        public string? SelectAgentPackageFolder(string? path) => AgentPackageDirectory;
     }
     private sealed class Confirmation : IConfirmationService
     {
