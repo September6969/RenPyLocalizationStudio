@@ -20,6 +20,14 @@
             <TextBlock Text="Agent 工作区" FontWeight="SemiBold"/>
             <TextBlock Margin="0,12,0,2" Text="{Binding Session.ProjectName}" TextWrapping="Wrap"/>
             <TextBlock Text="{Binding Session.Language}" Foreground="{DynamicResource TextMutedBrush}"/>
+            <Border Margin="0,12,0,0" Padding="8" CornerRadius="4" Background="{DynamicResource BackgroundLevel2}"
+                    Visibility="{Binding Session.HasExternalChange, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <StackPanel>
+                    <TextBlock Text="检测到外部写入" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Session.ExternalChangeNotice}" TextWrapping="Wrap" Margin="0,4" FontSize="12"/>
+                    <Button HorizontalAlignment="Left" Content="重新加载" Command="{Binding Session.ReloadExternalCommand}"/>
+                </StackPanel>
+            </Border>
         </StackPanel>
     </DataTemplate>
     <DataTemplate DataType="{x:Type vm:AgentDocument}">
@@ -43,6 +51,8 @@
                         <Label Content="场景声明"/><TextBox Width="120" Text="{Binding SceneScope}"/>
                         <CheckBox Content="当前筛选范围" IsChecked="{Binding FilterScope}"/>
                         <CheckBox Content="质量异常" IsChecked="{Binding QualityScope}"/>
+                        <Label Content="上下文"/><ComboBox Width="72" ItemsSource="{Binding ContextRanges}" SelectedIndex="{Binding ContextRangeIndex}"
+                            ToolTip="与翻译目标独立：精简只含目标相关源码与译文；标准为默认；完整含全量源码索引、剧情图与候选。token 预算为估算值。"/>
                     </WrapPanel>
                 </Expander>
                 <Label Content="任务 ID" Target="{Binding ElementName=JobId}"/>
@@ -55,6 +65,14 @@
                     <Button Content="接受全部" Command="{Binding AcceptAllCommand}"/>
 
                 </WrapPanel>
+                <Label Content="离线任务包（文件夹或 ZIP）" Target="{Binding ElementName=ImportPathBox}"/>
+                <WrapPanel>
+                    <TextBox x:Name="ImportPathBox" Width="420" Text="{Binding ImportPath, UpdateSourceTrigger=PropertyChanged}"/>
+                    <Button Margin="6,0" Content="选择 ZIP / 文件夹 / JSONL" Command="{Binding ChooseImportCommand}"/>
+                    <Button Content="导入" Command="{Binding ImportCommand}"/>
+                </WrapPanel>
+                <TextBlock Text="{Binding ImportOutcome.Summary}" Margin="0,4" TextWrapping="Wrap"/>
+                <ListBox ItemsSource="{Binding ImportOutcome.Errors}" MaxHeight="96" Margin="0,2"/>
                 <TextBlock Text="{Binding Message}" Margin="0,4" TextWrapping="Wrap"/>
             </StackPanel>
             <DataGrid ItemsSource="{Binding Changes}" SelectedItem="{Binding Selected}" AutoGenerateColumns="False"
@@ -81,11 +99,64 @@
                 </StackPanel>
                 <WrapPanel DockPanel.Dock="Bottom"><Button Content="选用此修订" Command="{Binding AcceptRevisionCommand}"/>
                     <Button Content="拒绝此修订" Command="{Binding RejectRevisionCommand}"/></WrapPanel>
-                <DataGrid ItemsSource="{Binding Revisions}" SelectedItem="{Binding SelectedRevision}" AutoGenerateColumns="False" IsReadOnly="True" EnableRowVirtualization="True">
-                    <DataGrid.Columns><DataGridTextColumn Header="版本" Binding="{Binding Revision}"/>
-                        <DataGridTextColumn Header="批次" Binding="{Binding Batch}"/><DataGridTextColumn Header="状态" Binding="{Binding State}"/>
-                        <DataGridTextColumn Header="译文" Binding="{Binding Translation}" Width="*"/><DataGridTextColumn Header="理由" Binding="{Binding Reason}" Width="*"/></DataGrid.Columns>
-                </DataGrid>
+                <TabControl>
+                    <TabItem Header="变更汇总">
+                        <DockPanel>
+                            <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                                <TextBlock Text="筛选类型、状态或风险" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBox Width="180" Text="{Binding ChangeFilter, UpdateSourceTrigger=PropertyChanged}"/>
+                            </WrapPanel>
+                            <StackPanel DockPanel.Dock="Bottom" Margin="0,4,0,0">
+                                <TextBlock Text="{Binding SelectedChange.Evidence}" TextWrapping="Wrap"/>
+                                <TextBlock Text="{Binding SelectedChange.Reason}" TextWrapping="Wrap"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                    <GroupBox Header="变更前"><TextBox IsReadOnly="True" Text="{Binding SelectedChange.Before, Mode=OneWay}" MaxHeight="120" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/></GroupBox>
+                                    <GroupBox Grid.Column="1" Header="变更后"><TextBox IsReadOnly="True" Text="{Binding SelectedChange.After, Mode=OneWay}" MaxHeight="120" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/></GroupBox>
+                                </Grid>
+                            </StackPanel>
+                            <DataGrid ItemsSource="{Binding VisibleChanges}" SelectedItem="{Binding SelectedChange}" AutoGenerateColumns="False" IsReadOnly="True"
+                                      EnableRowVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="类型" Binding="{Binding Kind}"/>
+                                    <DataGridTextColumn Header="状态" Binding="{Binding State}"/>
+                                    <DataGridTextColumn Header="风险" Binding="{Binding Risk}"/>
+                                    <DataGridTextColumn Header="理由" Binding="{Binding Reason}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </TabItem>
+                    <TabItem Header="修订">
+                        <DataGrid ItemsSource="{Binding Revisions}" SelectedItem="{Binding SelectedRevision}" AutoGenerateColumns="False" IsReadOnly="True" EnableRowVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                            <DataGrid.Columns><DataGridTextColumn Header="版本" Binding="{Binding Revision}"/>
+                                <DataGridTextColumn Header="批次" Binding="{Binding Batch}"/><DataGridTextColumn Header="状态" Binding="{Binding State}"/>
+                                <DataGridTextColumn Header="译文" Binding="{Binding Translation}" Width="*"/><DataGridTextColumn Header="理由" Binding="{Binding Reason}" Width="*"/></DataGrid.Columns>
+                        </DataGrid>
+                    </TabItem>
+                    <TabItem Header="应用记录">
+                        <DockPanel>
+                            <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                                <TextBlock Text="{Binding ApplicationSummary}" VerticalAlignment="Center" Foreground="{DynamicResource TextMutedBrush}"/>
+                                <ComboBox Width="140" Margin="10,0,0,0" ItemsSource="{Binding Filters}" SelectedItem="{Binding FilterText}" ToolTip="按状态筛选应用记录"/>
+                                <Button Content="刷新" Command="{Binding OverviewCommand}"/>
+                                <Button Content="标记人工校对" Command="{Binding ProofreadCommand}"/>
+                            </WrapPanel>
+                            <DataGrid ItemsSource="{Binding Applications}" SelectedItem="{Binding SelectedApplication}" AutoGenerateColumns="False" IsReadOnly="True"
+                                      EnableRowVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="状态" Binding="{Binding State}"/>
+                                    <DataGridTextColumn Header="原文" Binding="{Binding Original}" Width="*"/>
+                                    <DataGridTextColumn Header="基线" Binding="{Binding Baseline}" Width="*"/>
+                                    <DataGridTextColumn Header="译文" Binding="{Binding Translation}" Width="*"/>
+                                    <DataGridTextColumn Header="来源" Binding="{Binding Source}"/>
+                                    <DataGridTextColumn Header="修订" Binding="{Binding Revision}"/>
+                                    <DataGridTextColumn Header="尝试" Binding="{Binding Attempts}"/>
+                                    <DataGridTextColumn Header="说明" Binding="{Binding Detail}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </TabItem>
+                </TabControl>
             </DockPanel>
         </TabItem>
         <TabItem Header="额外文本">

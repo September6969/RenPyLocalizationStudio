@@ -3,7 +3,17 @@ using System.Text.RegularExpressions;
 namespace RenPyLocalizationStudio.Core.Agent;
 
 public sealed record AgentExportScope(string? File = null, string? Label = null, string? Scene = null,
-    bool QualityOnly = false, IReadOnlySet<string>? Keys = null);
+    bool QualityOnly = false, IReadOnlySet<string>? Keys = null, AgentContextRange Range = AgentContextRange.Standard)
+{
+    public string Summary() => $"范围 {Range} · 质量异常仅选 {QualityOnly} · 文件 {File ?? "全部"} · Label {Label ?? "全部"} · 场景 {Scene ?? "全部"}";
+}
+
+/// <summary>
+/// 上下文范围：精简只给必要上下文；标准为默认，含相关 Label/分支、已有译文与记忆；完整追加全量源码索引、剧情图与全部候选。
+/// 翻译目标（哪些条目）与上下文范围相互独立。
+/// </summary>
+public enum AgentContextRange { Minimal, Standard, Full }
+
 internal sealed record AgentCharacter(string Identifier, string DisplayName, string Path, int Line);
 internal sealed record SceneAnchor(string Statement, int Line);
 internal sealed class AgentSourceContext

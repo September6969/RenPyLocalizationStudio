@@ -315,7 +315,8 @@ translate schinese other_1:
         var fs = new FileSystemService();
         var session = new ProjectSessionViewModel(new ProjectAnalysisService(fs), new ProjectCatalogService(fs),
             new ProjectWriter(fs), new NullFileDialogService(), new AcceptConfirmationService(),
-            new AppSettingsStore(Path.Combine(project.Root, "settings.json")), new FixedThemeService(), new TaskCenterViewModel(), coordinator)
+            new AppSettingsStore(Path.Combine(project.Root, "settings.json")), new FixedThemeService(), new TaskCenterViewModel(), coordinator,
+            agentRegistry: new RenPyLocalizationStudio.App.Services.AgentJobRegistry(Path.Combine(project.Root, "agent-registry")))
         { ProjectPath = project.Root, Language = "schinese", AutoSaveEnabled = true };
         using var workspace = new TranslationWorkspaceViewModel(session, new EmptyPreviewService());
         await session.AnalyzeAsync();

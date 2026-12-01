@@ -45,7 +45,7 @@ internal sealed class WorkspaceTools(JobScope scope)
         return new { snapshot.Language, sources = snapshot.Sources.Count, nodes = snapshot.Graph.Nodes.Count, scope.Job.Manifest.JobId, snapshot.Diagnostics };
     }
 
-    [McpServerTool(Name = "job_status"), Description("读取任务的已提交数、剩余数和下一批次。")]
+    [McpServerTool(Name = "job_status"), Description("读取任务进度（目标、待领取、处理中、提交、待审核、已接受待保存、已应用、拒绝、冲突、重试、回滚、校对）和下一批次。")]
     public object Status() => scope.Job.Status(false);
 
     [McpServerTool(Name = "translation_next"), Description("领取下一未完成批次。返回稳定目标标识、基线、说话人和出处。")]
@@ -56,6 +56,44 @@ internal sealed class WorkspaceTools(JobScope scope)
 
     [McpServerTool(Name = "translation_submit"), Description("提交结构校验通过的 JSONL 结果，供工作区审阅。")]
     public Task<AgentReview> Submit(string jsonl, CancellationToken token) => Review(jsonl, true, token);
+
+    [McpServerTool(Name = "changes_accept"), Description("登记人工接受指定条目（已接受待保存）；实际写入文件仍需 changes_apply 或桌面保存。")]
+    public object Accept(string[] keys, CancellationToken token)
+    {
+        var snapshot = scope.ReadAsync(token).GetAwaiter().GetResult();
+        scope.Job.AcceptApplications(snapshot, keys, "mcp");
+        return scope.Job.Applications();
+    }
+
+    [McpServerTool(Name = "changes_revert"), Description("撤销尚未保存到文件的接受记录，条目退回待审核以便重新领取。")]
+    public object Revert(string[] keys, CancellationToken token)
+    {
+        var snapshot = scope.ReadAsync(token).GetAwaiter().GetResult();
+        return AgentSaveReconciliation.Revert(snapshot, scope.Job, keys, "mcp");
+    }
+
+    [McpServerTool(Name = "proofread_mark"), Description("把已应用或已接受的条目标记为人工校对，并保留原有译文。")]
+    public object Proofread(string[] keys)
+    {
+        var unknown = keys.Where(key => !scope.Job.IsTrustedTarget(key)).ToArray();
+        if (unknown.Length > 0) throw new InvalidDataException("条目不属于本任务：" + string.Join("、", unknown.Take(5)));
+        scope.Job.MarkProofread(keys);
+        return scope.Job.Applications();
+    }
+
+    [McpServerTool(Name = "extra_list"), Description("读取 tl/<language>/rls_extra_strings.rpy 中受管额外字符串的当前条目与诊断。")]
+    public async Task<object> ExtraStrings(CancellationToken token)
+    {
+        var state = new AgentExecution(scope.Job).ExtraState(await scope.ReadAsync(token));
+        return new { state.RelativePath, state.Exists, entries = state.Entries.Select(entry => new { entry.Old, entry.New }), state.Diagnostics };
+    }
+
+    [McpServerTool(Name = "extra_propose_extended"), Description("按 Add/Update/Remove 结构化条目提交额外字符串增量提案；Update/Remove 必须带读取时的预期译文。")]
+    public Task<AgentPatchChange> ExtraProposalExtended(AgentExtraEntry[] entries, string reason, bool replaceAll, string[]? replaceScope, CancellationToken token) =>
+        ProposeExtra(entries, reason, replaceAll, replaceScope, token);
+
+    private async Task<AgentPatchChange> ProposeExtra(AgentExtraEntry[] entries, string reason, bool replaceAll, string[]? replaceScope, CancellationToken token) =>
+        await new AgentExecution(scope.Job).ProposeExtraStringsAsync(await scope.ReadAsync(token), entries, reason, replaceAll, replaceScope, token);
 
     [McpServerTool(Name = "source_search"), Description("在当前项目已编入索引的源码中搜索文本，最多返回 200 处。")]
     public async Task<object> Search(string query, CancellationToken token) =>
@@ -122,6 +160,13 @@ internal sealed class WorkspaceTools(JobScope scope)
 
     [McpServerTool(Name = "glossary_list"), Description("项目共享记忆，包括来源、版本及人工确认状态。")]
     public object Memories() => new AgentMemory(AgentJob.DefaultRegistry, scope.Job.Manifest.ProjectId, scope.Language).List();
+
+    [McpServerTool(Name = "changes_list"), Description("列出统一变更集：译文修订与补丁/额外字符串/Replace 提案，可按状态过滤（proposed、applied、Pending、Accepted 等）。")]
+    public object Changes(string? state = null) => scope.Job.Changes(state);
+
+    [McpServerTool(Name = "application_list"), Description("列出本任务的应用记录：待审核、已接受待保存、已应用、部分应用、冲突、拒绝、失效、回滚、人工校对。")]
+    public object Applications(string? state = null) =>
+        state is null ? scope.Job.Applications() : scope.Job.Applications(AgentApplicationText.Parse(state));
 
     private async Task<AgentReview> Review(string jsonl, bool submit, CancellationToken token)
     {

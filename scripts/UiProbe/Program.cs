@@ -30,7 +30,9 @@ internal static class Program
         app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/RenPyLocalizationStudio;component/Themes/WorkspaceTemplates.xaml") });
         var fs = new FileSystemService();
         var saves = new Saves();
-        var session = new ProjectSessionViewModel(new Analysis(), new ProjectCatalogService(fs), saves, new Dialog(), new Confirmation(), new AppSettingsStore(Path.Combine(OutputDirectory, "settings.json")), new Theme(), new TaskCenterViewModel());
+        var session = new ProjectSessionViewModel(new Analysis(), new ProjectCatalogService(fs), saves, new Dialog(), new Confirmation(),
+            new AppSettingsStore(Path.Combine(OutputDirectory, "settings.json")), new Theme(), new TaskCenterViewModel(),
+            agentRegistry: new AgentJobRegistry(Path.Combine(OutputDirectory, "agent-registry")));
         using var workspace = new TranslationWorkspaceViewModel(session, new Preview());
         var view = new TranslationMainView { DataContext = workspace.Main };
         var sidebar = new TranslationSidebarView { DataContext = workspace.Sidebar };
@@ -324,8 +326,11 @@ internal static class Program
                 File.Copy(file, copy);
             }
             var fs = new FileSystemService();
+            // 使用隔离的任务登记目录，避免探针写入真实用户的任务记录；App 与 Core 共用同一目录。
+            var registry = new AgentJobRegistry(Path.Combine(trial.FullName, "registry"));
             var session = new ProjectSessionViewModel(new ProjectAnalysisService(fs), new ProjectCatalogService(fs), new ProjectWriter(fs),
-                new Dialog(), new Confirmation(), new AppSettingsStore(Path.Combine(trial.FullName, "settings.json")), new Theme(), new TaskCenterViewModel())
+                new Dialog(), new Confirmation(), new AppSettingsStore(Path.Combine(trial.FullName, "settings.json")), new Theme(), new TaskCenterViewModel(),
+                agentRegistry: registry)
             { ProjectPath = project, Language = "schinese" };
             Wait(session.AnalyzeAsync());
             using var translation = new TranslationWorkspaceViewModel(session);
@@ -341,7 +346,8 @@ internal static class Program
             }
             Click("导出任务");
             if (!Guid.TryParse(agent.Job, out var id)) throw new Exception("导出失败：" + session.Tasks.StatusMessage);
-            jobDirectory = Path.Combine(RenPyLocalizationStudio.Core.Agent.AgentJob.DefaultRegistry, id.ToString("N"));
+            jobDirectory = Path.Combine(registry.Directory, id.ToString("N"));
+            if (session.ActiveAgentJob?.Manifest.JobId != id) throw new Exception($"导出后未绑定当前任务，保存无法对账到应用记录。任务={id:N}，绑定={session.ActiveAgentJob?.Manifest.JobId:N}，登记={jobDirectory}，状态={session.Tasks.StatusMessage}");
             var batch = RenPyLocalizationStudio.Core.Agent.AgentContext.Batches(session.Snapshot!, 6000, false, default).First();
             var target = batch.Targets[0];
             var result = new RenPyLocalizationStudio.Core.Agent.AgentResult(id, "schinese", batch.Number, target.Key, "试译 " + target.Original, "核对剧情语境");
@@ -352,9 +358,21 @@ internal static class Program
             if (agent.Changes.Count != 1) throw new Exception("审阅差异数量不正确：" + agent.Message);
             Click("接受全部");
             if (!session.HasUnsavedChanges) throw new Exception("接受提案未更新译文：" + agent.Message);
+            // 接受后：共享应用记录记为“已接受待保存”，且尚未写入磁盘。
+            var accepted = registry.Jobs(session.Snapshot!).Single().Applications();
+            if (accepted.Count != 1 || accepted[0].State != RenPyLocalizationStudio.Core.Agent.AgentApplicationState.Accepted)
+                throw new Exception("接受后应用记录不是已接受待保存：" + string.Join(",", accepted.Select(a => a.State)));
             Wait(session.SaveAsync(false));
             if (!Directory.EnumerateFiles(project, "*.rpy", SearchOption.AllDirectories).Any(file => File.ReadAllText(file).Contains("试译")))
                 throw new Exception("桌面保存未回填夹具");
+            // 保存后：逐文件结果推进为“已应用”，并可从“总览与记录”的应用记录视图读取。
+            var applied = registry.Jobs(session.Snapshot!).Single().Applications();
+            if (applied.Count != 1 || applied[0].State != RenPyLocalizationStudio.Core.Agent.AgentApplicationState.Applied)
+                throw new Exception("保存后应用记录未推进为已应用：" + string.Join(",", applied.Select(a => a.State)));
+            agent.ApplicationFilter = null;
+            Wait(agent.RefreshApplicationsForProbe());
+            if (agent.Applications.Count != 1) throw new Exception("应用记录视图为空");
+            if (agent.ApplicationSummary.Length == 0) throw new Exception("应用记录汇总为空");
         }
         finally
         {

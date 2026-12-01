@@ -1,8 +1,21 @@
 namespace RenPyLocalizationStudio.Core.Agent;
 
 public sealed record AgentReference(string Path, int Line, string? NodeId);
+/// <summary>任务目标。估算 token 仅用于预算提示：CJK 每字约 1，其余每 4 字符约 1，明确标为估算。</summary>
 public sealed record AgentTarget(string Key, string Original, string Baseline, string OriginalHash,
-    string Group, string? Speaker, string? NodeId, AgentReference[] References, string Location, string? SceneEvidence = null);
+    string Group, string? Speaker, string? NodeId, AgentReference[] References, string Location, string? SceneEvidence = null)
+{
+    public int EstimatedInputTokens => 48 + Estimate(Original) + Estimate(Baseline) + References.Length * 12;
+    public int EstimatedOutputTokens => 16 + Estimate(Original);
+    /// <summary>该条目单独是否已超过预算；超限条目在导出时单独成批。</summary>
+    public bool ExceedsBudget(int budget) => EstimatedInputTokens + EstimatedOutputTokens > budget;
+    internal static int Estimate(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        static bool IsCjk(char value) => value > 0x2E7F && value < 0xA4D0;
+        return text.Count(IsCjk) + (int)Math.Ceiling(text.Count(character => !IsCjk(character)) / 4d);
+    }
+}
 public sealed record AgentBatch(int Number, string Group, IReadOnlyList<AgentTarget> Targets,
     int EstimatedInput, int EstimatedOutput, string? PreviousKey, string? NextKey);
 
@@ -54,8 +67,16 @@ public static class AgentContext
             if (scene != null) group += $"/scene@{scene.Line}";
             var target = new AgentTarget(key, row.Original!, row.Translation, TranslationIdentity.Hash(row.Original!),
                 group, node?.Speaker, node?.Id, references, row.Impact, scene?.Statement);
-            var cost = 48 + (target.Original.Length + target.Baseline.Length + target.Location.Length) / 2 + references.Length * 12;
-            var expected = 16 + target.Original.Length;
+            var cost = target.EstimatedInputTokens;
+            var expected = target.EstimatedOutputTokens;
+            if (batch.Count > 0 && target.ExceedsBudget(budget))
+            {
+                // 超限条目单独成批，不与其它条目合并；估算标签保留，提示调用方按需拆分。
+                yield return new(number++, batch[0].Group, batch, input, output, previous, key);
+                previous = batch[^1].Key;
+                batch = [];
+                input = output = 0;
+            }
             if (batch.Count > 0 && (batch[0].Group != group || cost + expected + input + output > budget))
             {
                 yield return new(number++, batch[0].Group, batch, input, output, previous, key);
@@ -66,6 +87,13 @@ public static class AgentContext
             batch.Add(target);
             input += cost;
             output += expected;
+            if (target.ExceedsBudget(budget))
+            {
+                yield return new(number++, group, batch, input, output, previous, null);
+                previous = key;
+                batch = [];
+                input = output = 0;
+            }
         }
         if (batch.Count > 0) yield return new(number, batch[0].Group, batch, input, output, previous, null);
     }

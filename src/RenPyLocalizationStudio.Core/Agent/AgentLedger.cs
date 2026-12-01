@@ -28,6 +28,8 @@ internal sealed class AgentLedger : IDisposable
             CREATE TABLE IF NOT EXISTS lease(batch INTEGER PRIMARY KEY,worker TEXT NOT NULL,expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 action TEXT NOT NULL, entry TEXT NOT NULL, revision INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS revision_entry ON revision(entry);
+            CREATE INDEX IF NOT EXISTS audit_revision ON audit(revision);
             """;
         command.ExecuteNonQuery();
     }
@@ -47,23 +49,15 @@ internal sealed class AgentLedger : IDisposable
         advance.Transaction = transaction;
         advance.CommandText = """
             INSERT INTO current(entry,revision,state) VALUES($key,$id,'submitted')
-            ON CONFLICT(entry) DO UPDATE SET revision=excluded.revision,state=CASE
-                WHEN current.revision=$base OR current.state='retry' OR
-                    (SELECT translation FROM revision WHERE id=current.revision)=(SELECT translation FROM revision WHERE id=$id)
-                THEN 'submitted' ELSE 'conflict' END;
-            INSERT INTO audit(action,entry,revision) VALUES('submit',$key,$id);
+            ON CONFLICT(entry) DO UPDATE SET revision=excluded.revision,state='submitted'
+                WHERE current.revision=$base;
+            INSERT INTO audit(action,entry,revision)
+                SELECT CASE WHEN revision=$id THEN 'submit' ELSE 'conflict' END,$key,$id
+                FROM current WHERE entry=$key;
             """;
         advance.Parameters.Add("$key", SqliteType.Text);
         advance.Parameters.Add("$id", SqliteType.Integer);
         advance.Parameters.Add("$base", SqliteType.Integer);
-        using var repeat = _connection.CreateCommand();
-        repeat.Transaction = transaction;
-        repeat.CommandText = """
-            UPDATE current SET state='submitted' WHERE entry=$key AND state='retry'
-                AND revision=(SELECT id FROM revision WHERE digest=$digest)
-            """;
-        repeat.Parameters.Add("$key", SqliteType.Text);
-        repeat.Parameters.Add("$digest", SqliteType.Text);
         foreach (var result in results)
         {
             token.ThrowIfCancellationRequested();
@@ -72,13 +66,8 @@ internal sealed class AgentLedger : IDisposable
             command.Parameters["$value"].Value = result.Translation;
             command.Parameters["$reason"].Value = result.Reason;
             command.Parameters["$digest"].Value = TranslationIdentity.Hash(JsonSerializer.Serialize(result, AgentPackage.Json));
-            if (command.ExecuteScalar() is not long revision)
-            {
-                repeat.Parameters["$key"].Value = result.Key;
-                repeat.Parameters["$digest"].Value = command.Parameters["$digest"].Value;
-                repeat.ExecuteNonQuery();
-                continue;
-            }
+            // 幂等：相同内容已登记（无论来自相同或不同的幂等键）不重复计数，也不新增修订。
+            if (command.ExecuteScalar() is not long revision) continue;
             advance.Parameters["$base"].Value = result.BaseRevision ?? 0;
             advance.Parameters["$key"].Value = result.Key;
             advance.Parameters["$id"].Value = revision;
@@ -87,13 +76,18 @@ internal sealed class AgentLedger : IDisposable
         transaction.Commit();
     }
 
-    public IReadOnlyList<AgentRevision> Current(bool history = false)
+    public IReadOnlyList<AgentRevision> Current(bool history = false, IReadOnlyCollection<string>? keys = null)
     {
         using var command = _connection.CreateCommand();
         command.CommandText = """
-            SELECT r.id,r.entry,r.batch,r.translation,r.reason,COALESCE(c.state,'superseded')
-            FROM revision r LEFT JOIN current c ON c.revision=r.id
-            """ + (history ? "" : " WHERE c.revision IS NOT NULL") + " ORDER BY r.id";
+            SELECT r.id,r.entry,r.batch,r.translation,r.reason,
+                COALESCE(c.state, CASE WHEN EXISTS(
+                    SELECT 1 FROM audit a WHERE a.revision=r.id AND a.action='conflict'
+                ) THEN 'conflict' ELSE 'superseded' END)
+            FROM revision r LEFT JOIN current c ON c.revision=r.id WHERE 1=1
+            """ + (history ? "" : " AND c.revision IS NOT NULL")
+            + (keys is null ? "" : " AND r.entry IN (SELECT value FROM json_each($keys))") + " ORDER BY r.id";
+        if (keys is not null) command.Parameters.AddWithValue("$keys", JsonSerializer.Serialize(keys));
         var rows = new List<AgentRevision>();
         using var reader = command.ExecuteReader();
         while (reader.Read()) rows.Add(new(reader.GetInt64(0), reader.GetString(1), reader.GetInt32(2),
@@ -132,6 +126,40 @@ internal sealed class AgentLedger : IDisposable
         command.CommandText = "INSERT INTO audit(action,entry,revision) VALUES('retry',$key,$id)";
         command.ExecuteNonQuery();
         transaction.Commit();
+    }
+
+    /// <summary>回滚后把指定修订退回待办：当前修订回到 retry，任务进度随之重新可领取。</summary>
+    public void Reopen(IEnumerable<long> revisions)
+    {
+        using var transaction = _connection.BeginTransaction();
+        using var update = _connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = "UPDATE current SET state='retry' WHERE revision=$id";
+        update.Parameters.AddWithValue("$id", 0L);
+        using var audit = _connection.CreateCommand();
+        audit.Transaction = transaction;
+        audit.CommandText = "INSERT INTO audit(action,entry,revision) SELECT 'reopen', entry, id FROM revision WHERE id=$id";
+        audit.Parameters.AddWithValue("$id", 0L);
+        foreach (var revision in revisions)
+        {
+            update.Parameters["$id"].Value = revision;
+            if (update.ExecuteNonQuery() != 1) continue;
+            audit.Parameters["$id"].Value = revision;
+            audit.ExecuteNonQuery();
+        }
+        transaction.Commit();
+    }
+
+    /// <summary>读取全部租约（含已过期），进度统计按过期时间自行判定。</summary>
+    public IReadOnlyList<LeaseRow> Leases()
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = "SELECT batch,worker,expires FROM lease ORDER BY batch";
+        using var reader = command.ExecuteReader();
+        var rows = new List<LeaseRow>();
+        while (reader.Read())
+            rows.Add(new(reader.GetInt32(0), reader.GetString(1), DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(2))));
+        return rows;
     }
 
     public int? Claim(IEnumerable<int> pendingBatches, string worker)

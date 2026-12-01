@@ -42,6 +42,8 @@ public sealed class ProjectWriter : IProjectSaveService
     private readonly TranslationValidator _validator = new();
     private readonly IFileSystemService _fileSystem;
     internal Action<AtomicWriteRequest>? BeforeCommit { get; init; }
+    /// <summary>替换成功后立即回调；用于在崩溃窗口内尽可能缩小“已写盘但日志未标记”的区间。</summary>
+    internal Action<AtomicWriteRequest>? AfterCommit { get; init; }
 
     public ProjectWriter(IFileSystemService fileSystem) => _fileSystem = fileSystem;
 
@@ -143,6 +145,7 @@ public sealed class ProjectWriter : IProjectSaveService
             _tlParser.Parse(validationFile, document.RelativePath, snapshot.Language);
             var writeRequest = new AtomicWriteRequest(targetResult.Value, document.File.Encode(editedText),
                 request.ForceOverwrite ? null : expectedSha256);
+            var tracked = TrackCommit(writeRequest);
             BeforeCommit?.Invoke(writeRequest);
             var write = await _fileSystem.AtomicWriteAsync(writeRequest, progress, cancellationToken).ConfigureAwait(false);
             if (!write.IsSuccess)
@@ -163,6 +166,8 @@ public sealed class ProjectWriter : IProjectSaveService
                 }
                 continue;
             }
+            // 已落盘：先标记提交态（Agent 日志）并写回真实写后哈希，再刷新内存基线，避免二者之间崩溃导致状态分叉。
+            AfterCommit?.Invoke(tracked with { WrittenSha256 = write.Value!.Sha256 });
             document.BaselineText = editedText;
             document.BaselineSha256 = write.Value!.Sha256;
             foreach (var (unit, savedState) in savedStates)
@@ -409,6 +414,12 @@ public sealed class ProjectWriter : IProjectSaveService
 
         return builder.ToString();
     }
+
+    /// <summary>
+    /// 供提交前/后回调使用的写入对象：无论是否强制覆盖，都保留磁盘基线（强制覆盖只作用于实际写入请求），
+    /// 以便回调能登记真实的写前基线并在写盘后记录真实写后哈希。
+    /// </summary>
+    private static AtomicWriteRequest TrackCommit(AtomicWriteRequest writeRequest) => writeRequest with { ExpectedSha256 = null };
 
     private static Utf8TextFile CloneWithText(Utf8TextFile original, string text) => new()
     {

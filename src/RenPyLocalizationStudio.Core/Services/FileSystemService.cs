@@ -7,7 +7,11 @@ public sealed record ValidatedProjectPath(ProjectRoot Root, string FullPath, str
 public sealed record ValidatedExecutablePath(string FullPath, string Sha256 = "");
 public sealed record ValidatedToolPath(string FullPath, string Sha256 = "");
 public sealed record BinaryFileContent(byte[] Content, string Sha256);
-public sealed record AtomicWriteRequest(ValidatedProjectPath Target, byte[] Content, string? ExpectedSha256, string BackupSuffix = ".rls.bak", bool RequireTargetMissing = false);
+/// <summary>原子写请求。WrittenSha256 只在提交后回调中由实际写盘内容填入，用于日志记录真实写后哈希。</summary>
+public sealed record AtomicWriteRequest(ValidatedProjectPath Target, byte[] Content, string? ExpectedSha256, string BackupSuffix = ".rls.bak", bool RequireTargetMissing = false)
+{
+    public string? WrittenSha256 { get; init; }
+}
 public sealed record AtomicWriteSummary(string RelativePath, string Sha256, bool BackupCreated);
 public sealed record FileMoveRequest(ValidatedProjectPath Source, ValidatedProjectPath Target, string ExpectedSourceSha256);
 public sealed record FileMoveSummary(string SourceRelativePath, string TargetRelativePath);

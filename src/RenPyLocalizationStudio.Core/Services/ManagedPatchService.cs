@@ -10,7 +10,14 @@ public sealed record ManagedPatchRequest(
     string RelativePath,
     IReadOnlyList<PatchModule> Modules,
     string? ExpectedSha256 = null,
-    bool RequireTargetMissing = false);
+    bool RequireTargetMissing = false)
+{
+    /// <summary>替换全部：目标模块的受管区块整体改写为此内容。必须与模块列表互斥，并在预览中返回明确影响范围。</summary>
+    public PatchModule? ReplaceAll { get; init; }
+    public IReadOnlyList<string>? ReplaceScope { get; init; }
+    /// <summary>已固化到磁盘的完整写后内容。设置后 Execute 只校验基线并原子替换，不再重新预览生成内容。</summary>
+    public byte[]? WriteBytes { get; init; }
+}
 public sealed record ManagedPatchPreview(
     string RelativePath,
     string OriginalText,
@@ -19,7 +26,14 @@ public sealed record ManagedPatchPreview(
     bool HasBom,
     string NewLine,
     string? OriginalSha256 = null,
-    bool TargetExists = false);
+    bool TargetExists = false)
+{
+    /// <summary>本次预览对每个模块生效的条目（例如 EXTRASTRINGS 的 old/new 列表），供调用方核对增量结果。</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> ModuleEntries { get; init; } =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+    public IReadOnlyList<string> ReplaceAffected { get; init; } = [];
+    public IReadOnlyList<string> ReplaceUnexpected { get; init; } = [];
+}
 public sealed record ManagedPatchWriteRequest(ManagedPatchRequest Patch, bool Confirmed);
 public sealed record ManagedPatchWriteSummary(string RelativePath, string Sha256, bool BackupCreated);
 
@@ -64,9 +78,34 @@ public sealed class ManagedPatchService : IManagedPatchService
         diagnostics.AddRange(ValidateManagedMarkers(original, request.RelativePath));
         if (request.Modules.GroupBy(module => module.Kind).Any(group => group.Count() > 1))
             diagnostics.Add(new(DiagnosticSeverity.Error, "PATCH_DUPLICATE_MODULE", "同一模块在请求中重复。", request.RelativePath));
+        if (request.ReplaceAll is { } all && request.Modules.Count > 0)
+            diagnostics.Add(new(DiagnosticSeverity.Error, "PATCH_REPLACE_ALL_EXCLUSIVE", "替换全部不能与逐模块修改同时提交。", request.RelativePath));
+        var entries = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        IReadOnlyList<string> replaced = [];
+        IReadOnlyList<string> unexpected = [];
+        if (request.ReplaceAll is { } replacement)
+        {
+            var name = replacement.Kind.ToString().ToUpperInvariant();
+            var (found, after) = ReplaceManagedBlock(updated, name, replacement, newLine);
+            updated = after;
+            var scope = request.ReplaceScope ?? [];
+            if (scope.Count == 0)
+                diagnostics.Add(new(DiagnosticSeverity.Error, "PATCH_REPLACE_ALL_SCOPE_REQUIRED", "替换全部必须给出明确范围。", request.RelativePath, Category: DiagnosticCategory.Patch));
+            var scopeSet = scope.ToHashSet(StringComparer.Ordinal);
+            replaced = found.Where(oldText => scopeSet.Contains(oldText)).ToArray();
+            unexpected = found.Where(oldText => !scopeSet.Contains(oldText)).ToArray();
+            if (unexpected.Count > 0)
+                diagnostics.Add(new Diagnostic(DiagnosticSeverity.Error, "PATCH_REPLACE_ALL_UNEXPECTED",
+                    $"替换全部会删除范围之外的条目：{string.Join("、", unexpected.Take(5))}。", request.RelativePath, Category: DiagnosticCategory.Patch));
+            if (scope.Count > 0 && replaced.Count != scopeSet.Count)
+                diagnostics.Add(new Diagnostic(DiagnosticSeverity.Error, "PATCH_REPLACE_ALL_SCOPE_STALE",
+                    "替换范围与受管区块当前内容不一致，请重新读取后重试。", request.RelativePath, Category: DiagnosticCategory.Patch));
+            if (replacement.Kind == PatchModuleKind.ExtraStrings) entries[name] = ParseBlocks(replacement.Content);
+        }
         if (diagnostics.Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
         {
-            var invalidPreview = new ManagedPatchPreview(request.RelativePath, original, original, diagnostics, hasBom, newLine, originalSha256, targetExists);
+            var invalidPreview = new ManagedPatchPreview(request.RelativePath, original, original, diagnostics, hasBom, newLine, originalSha256, targetExists)
+            { ModuleEntries = entries, ReplaceAffected = replaced, ReplaceUnexpected = unexpected };
             return new OperationResult<ManagedPatchPreview>(OperationStatus.Failed, invalidPreview, diagnostics);
         }
         foreach (var module in request.Modules)
@@ -75,42 +114,75 @@ public sealed class ManagedPatchService : IManagedPatchService
                 return OperationResult<ManagedPatchPreview>.Cancelled(
                     new Diagnostic(DiagnosticSeverity.Info, "PATCH_PREVIEW_CANCELLED", "补丁预览已取消。", request.RelativePath, Category: DiagnosticCategory.Patch));
             var name = module.Kind.ToString().ToUpperInvariant();
-            var begin = $"# RLS-ZZZ-BEGIN {name}";
-            var end = $"# RLS-ZZZ-END {name}";
-            var block = begin + newLine + NormalizeNewLines(module.Content, newLine).TrimEnd('\r', '\n') + newLine + end;
-            var pattern = $"(?m)^[ \\t]*{Regex.Escape(begin)}[ \\t]*\\r?$.*?^[ \\t]*{Regex.Escape(end)}[ \\t]*\\r?$";
-            var matches = Regex.Matches(updated, pattern, RegexOptions.Singleline);
-            if (matches.Count > 1)
-            {
-                diagnostics.Add(new Diagnostic(DiagnosticSeverity.Error, "PATCH_DUPLICATE_MANAGED_BLOCK", $"受管区块 {name} 出现多次。", request.RelativePath, Category: DiagnosticCategory.Patch));
-                continue;
-            }
-            if (!module.Enabled)
-            {
-                // 向导取消某个模块时只删除该模块的受管区块，标记外内容保持不变。
-                if (matches.Count == 1) updated = Regex.Replace(updated, pattern, string.Empty, RegexOptions.Singleline);
-                continue;
-            }
-            updated = matches.Count == 1 ? Regex.Replace(updated, pattern, _ => block, RegexOptions.Singleline)
-                : AppendBlock(updated, block, newLine);
+            var (existing, after) = ReplaceManagedBlock(updated, name, module, newLine);
+            updated = after;
+            entries[name] = module.Kind == PatchModuleKind.ExtraStrings ? ParseBlocks(module.Enabled ? module.Content : string.Empty) : existing;
         }
         progress.Report(ToolOperationProgress.Create(ToolOperationStage.Planning, "补丁差异已生成", relativePath: request.RelativePath));
-        var preview = new ManagedPatchPreview(request.RelativePath, original, updated, diagnostics, hasBom, newLine, originalSha256, targetExists);
+        var preview = new ManagedPatchPreview(request.RelativePath, original, updated, diagnostics, hasBom, newLine, originalSha256, targetExists)
+        { ModuleEntries = entries, ReplaceAffected = replaced, ReplaceUnexpected = unexpected };
         return new(diagnostics.Any(x => x.Severity == DiagnosticSeverity.Error) ? OperationStatus.Failed : OperationStatus.Succeeded, preview, diagnostics);
+    }
+
+    private static (string[] Existing, string Updated) ReplaceManagedBlock(string text, string name, PatchModule module, string newLine)
+    {
+        var begin = $"# RLS-ZZZ-BEGIN {name}";
+        var end = $"# RLS-ZZZ-END {name}";
+        var block = begin + newLine + NormalizeNewLines(module.Content, newLine).TrimEnd('\r', '\n') + newLine + end;
+        var pattern = $"(?m)^[ \\t]*{Regex.Escape(begin)}[ \\t]*\\r?$.*?^[ \\t]*{Regex.Escape(end)}[ \\t]*\\r?$";
+        var matches = Regex.Matches(text, pattern, RegexOptions.Singleline);
+        if (matches.Count > 1) return ([], text);
+        var existing = matches.Count == 1 ? ParseBlocks(Regex.Replace(matches[0].Value, "^[ \\t]*|\\r?$", string.Empty, RegexOptions.Multiline)) : [];
+        if (!module.Enabled)
+        {
+            // 向导取消某个模块时只删除该模块的受管区块，标记外内容保持不变。
+            return (existing, matches.Count == 1 ? Regex.Replace(text, pattern, string.Empty, RegexOptions.Singleline) : text);
+        }
+        return (existing, matches.Count == 1 ? Regex.Replace(text, pattern, _ => block, RegexOptions.Singleline) : AppendBlock(text, block, newLine));
+    }
+
+    private static string[] ParseBlocks(string block)
+    {
+        var entries = new List<string>();
+        string? pending = null;
+        foreach (var raw in block.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.StartsWith("old ", StringComparison.Ordinal)) pending = Agent.AgentExtraStrings.Unquote(line[4..]);
+            else if (line.StartsWith("new ", StringComparison.Ordinal) && pending is not null)
+            {
+                entries.Add(pending);
+                pending = null;
+            }
+        }
+        return entries.ToArray();
     }
 
     public async Task<OperationResult<ManagedPatchWriteSummary>> ExecuteAsync(ManagedPatchWriteRequest request, IProgress<ToolOperationProgress> progress, CancellationToken cancellationToken)
     {
         if (!request.Confirmed) return OperationResult<ManagedPatchWriteSummary>.Failure(new Diagnostic(DiagnosticSeverity.Error, "PATCH_CONFIRMATION_REQUIRED", "写入补丁前必须确认差异。", request.Patch.RelativePath, Category: DiagnosticCategory.Patch));
-        var preview = await PreviewAsync(request.Patch, progress, cancellationToken).ConfigureAwait(false);
-        if (!preview.IsSuccess || preview.Value is null) return new(preview.Status, null, preview.Diagnostics);
         var target = _fileSystem.ValidateProjectPath(request.Patch.Project, request.Patch.RelativePath);
         if (!target.IsSuccess || target.Value is null) return new(OperationStatus.Failed, null, target.Diagnostics);
-        var payload = new UTF8Encoding(false, true).GetBytes(preview.Value.UpdatedText);
-        var bytes = preview.Value.HasBom ? Encoding.UTF8.GetPreamble().Concat(payload).ToArray() : payload;
-        var expectedSha256 = request.Patch.ExpectedSha256 ?? preview.Value.OriginalSha256;
-        var requireTargetMissing = request.Patch.RequireTargetMissing ||
-                                    (!preview.Value.TargetExists && request.Patch.ExpectedSha256 is null);
+        byte[] bytes;
+        string? expectedSha256;
+        bool requireTargetMissing;
+        if (request.Patch.WriteBytes is { } fixedBytes)
+        {
+            // 审阅后固化的内容：只核对文件基线，再原子替换，不重新生成文本。
+            bytes = fixedBytes;
+            expectedSha256 = request.Patch.ExpectedSha256;
+            requireTargetMissing = request.Patch.RequireTargetMissing;
+        }
+        else
+        {
+            var preview = await PreviewAsync(request.Patch, progress, cancellationToken).ConfigureAwait(false);
+            if (!preview.IsSuccess || preview.Value is null) return new(preview.Status, null, preview.Diagnostics);
+            var payload = new UTF8Encoding(false, true).GetBytes(preview.Value.UpdatedText);
+            bytes = preview.Value.HasBom ? Encoding.UTF8.GetPreamble().Concat(payload).ToArray() : payload;
+            expectedSha256 = request.Patch.ExpectedSha256 ?? preview.Value.OriginalSha256;
+            requireTargetMissing = request.Patch.RequireTargetMissing ||
+                                        (!preview.Value.TargetExists && request.Patch.ExpectedSha256 is null);
+        }
         var write = await _fileSystem.AtomicWriteAsync(new AtomicWriteRequest(
             target.Value,
             bytes,

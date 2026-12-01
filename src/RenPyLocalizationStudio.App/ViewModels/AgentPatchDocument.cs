@@ -1,3 +1,4 @@
+using System.IO;
 using CommunityToolkit.Mvvm.Input;
 using RenPyLocalizationStudio.App.Services;
 using RenPyLocalizationStudio.Core;
@@ -11,6 +12,12 @@ public sealed partial class AgentDocument
     private string? _patchId;
     private AgentPatchChange? _patchChange;
     private IReadOnlyList<string> _patchIds = [];
+    private string _importPath = "";
+    private AgentImportOutcome? _import;
+    public string ImportPath { get => _importPath; set => SetProperty(ref _importPath, value); }
+    public AgentImportOutcome? ImportOutcome { get => _import; private set => SetProperty(ref _import, value); }
+    public IAsyncRelayCommand ChooseImportCommand { get; }
+    public IAsyncRelayCommand ImportCommand { get; }
     public IReadOnlyList<string> Modes { get; } = ["只读", "半自动", "高度自主"];
     public int ModeIndex { get; set; } = 1;
     public bool GrantTranslation { get; set; } = true;
@@ -24,10 +31,51 @@ public sealed partial class AgentDocument
     public IAsyncRelayCommand InspectPatchCommand { get; }
     public IAsyncRelayCommand ApplyPatchCommand { get; }
 
+    /// <summary>选择离线任务文件夹、ZIP 或结果 JSONL；导入后合法条目进入待审核，损坏条目仅记录在结果中。</summary>
+    private Task ChooseImportAsync()
+    {
+        var selected = Directory.Exists(ImportPath) || ImportPath.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)
+            ? _session.FileDialog.SelectResultsFile(ImportPath)
+            : _session.FileDialog.SelectAgentPackage(ImportPath);
+        if (selected is null) return Task.CompletedTask;
+        ImportPath = selected;
+        // 选择 ZIP/文件夹后立即导入；选择单个 JSONL 时只填写路径，由用户点击“导入”再预览，避免误提交。
+        return selected.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) ? Task.CompletedTask : ImportAsync();
+    }
+
+    private Task ImportAsync() => _session.Tasks.RunAsync("正在导入离线任务包", async token =>
+    {
+        var snapshot = _session.Snapshot ?? throw new InvalidOperationException("请先分析项目。");
+        var execution = CurrentExecution(snapshot);
+        var job = execution.JobInfo;
+        var package = ImportPath.Trim();
+        if (package.Length == 0) throw new InvalidOperationException("请选择任务文件夹、ZIP 或结果 JSONL。");
+        var outcome = await Task.Run(async () =>
+        {
+            if (!package.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+            {
+                var (translations, proposals) = await AgentResultPackage.ImportCompleteAsync(snapshot, job, package, token);
+                var errors = translations.Errors.Concat(proposals.Items.Where(item => item.State == AgentProposalState.Rejected)
+                    .Select(item => $"{item.File}：{item.Message}")).ToArray();
+                return new AgentImportOutcome(package, translations.Accepted + proposals.Registered,
+                    translations.Rejected + proposals.Rejected, errors, $"{translations.Summary} {proposals.Summary}");
+            }
+            // 单个 JSONL：合法行登记，非法行只报告，不阻塞其他条目。
+            var review = AgentResultPackage.ImportResultFile(snapshot, job, package, token);
+            if (review.Errors.Count == 0) return new AgentImportOutcome(package, review.Changes.Count, 0, [], $"从 JSONL 导入 {review.Changes.Count} 条合法结果。");
+            return new AgentImportOutcome(package, review.Changes.Count, review.Errors.Count, review.Errors, $"JSONL：导入 {review.Changes.Count} 条，拒绝 {review.Errors.Count} 条。");
+        }, token);
+        if (snapshot != _session.Snapshot) return;
+        ImportOutcome = outcome;
+        Message = outcome.Summary + (outcome.Errors.Count > 0 ? "详情见导入结果。" : "");
+        _session.Tasks.StatusMessage = Message;
+        await RefreshApplicationsAsync();
+    });
+
     private AgentExecution CurrentExecution(ProjectSnapshot snapshot)
     {
         if (!Guid.TryParse(Job, out var id)) throw new InvalidOperationException("请填写任务 ID。");
-        var job = new AgentJob(AgentJob.DefaultRegistry, id);
+        var job = new AgentJob(_session.AgentRegistry.Directory, id);
         if (job.Manifest.ProjectId != AgentPackage.ProjectId(snapshot) || job.Manifest.Language != snapshot.Language)
             throw new InvalidOperationException("任务与当前项目或语言不匹配。");
         return new(job);

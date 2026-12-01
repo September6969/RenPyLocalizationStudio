@@ -577,6 +577,8 @@ public sealed partial class TranslationWorkspaceViewModel : WorkspaceViewModelBa
         var savedUndoEdited = _bulkUndoEdited;
         var savedEditorialUndo = _session.IsReloadingAfterSave ? _editorialUndo : null;
         ResetOperations();
+        // 新快照重建了全部条目对象：保存后按身份把人工撤销重绑到新快照，重新分析则弃用撤销历史。
+        ClearUndoAfterSave();
         if (snapshot is not null && savedUndo is not null) RebindSavedUndo(snapshot, savedUndo, savedUndoEdited);
         if (_bulkUndo is not null) _editorialUndo = savedEditorialUndo;
         _translationMemory = snapshot is null ? null : new TranslationMemoryIndex(snapshot);

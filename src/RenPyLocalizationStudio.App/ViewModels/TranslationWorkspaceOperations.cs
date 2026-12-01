@@ -1,6 +1,8 @@
+using System.IO;
 using CommunityToolkit.Mvvm.Input;
 using RenPyLocalizationStudio.App.Services;
 using RenPyLocalizationStudio.Core;
+using RenPyLocalizationStudio.Core.Agent;
 
 namespace RenPyLocalizationStudio.App.ViewModels;
 
@@ -36,6 +38,9 @@ public sealed partial class TranslationWorkspaceViewModel
     private IReadOnlyList<BulkTranslationProposal>? _bulkPlan;
     private IReadOnlyList<BulkTranslationProposal>? _bulkUndo;
     private bool _bulkUndoEdited;
+    private IReadOnlyList<string>? _bulkUndoAgentKeys;
+    /// <summary>最近一次批量应用涉及的 Agent 条目；撤销时用于把应用记录退回待审核。</summary>
+    private IReadOnlyList<string>? _lastAgentAcceptedKeys;
     public Task PendingResults { get; private set; } = Task.CompletedTask;
     public bool IsComputing
     {
@@ -164,14 +169,28 @@ public sealed partial class TranslationWorkspaceViewModel
         var changes = selected.DistinctBy(p => p.Target.Id).ToArray();
         foreach (var change in changes) SetEntryTranslation(change.Target, change.Translation!);
         _bulkUndo = changes;
-        _editorialUndo = null;
         _bulkUndoEdited = false;
+        _bulkUndoAgentKeys = null;
+        // 普通批量编辑会覆盖上一次的撤销历史；Agent 接受随后通过 ApplyAgentChanges 重新挂上自己的条目。
+        _editorialUndo = null;
         _bulkPlan = null;
         _bulkCapture = null;
         PublishBulkChange();
         _session.Tasks.StatusMessage = $"已应用 {changes.Length:N0} 条批量编辑，可撤销。";
         return true;
     }
+
+    /// <summary>Agent 接受译文：与批量编辑共用计划校验和撤销机制，但额外记录涉及的条目供应用记录对账。</summary>
+    public bool ApplyAgentChanges(IReadOnlyList<BulkTranslationProposal> selected, IReadOnlyList<string> keys)
+    {
+        if (!ApplyBulk(selected)) return false;
+        _bulkUndoAgentKeys = keys;
+        _lastAgentAcceptedKeys = keys;
+        return true;
+    }
+
+    public IReadOnlyList<string>? UndoAgentKeys => _bulkUndoAgentKeys;
+    public IReadOnlyList<string>? LastAgentAcceptedKeys => _lastAgentAcceptedKeys;
 
     private static void SetEntryTranslation(TranslationReadEntry entry, string translation)
     {
@@ -186,10 +205,29 @@ public sealed partial class TranslationWorkspaceViewModel
         { _session.Tasks.StatusMessage = "批量目标已被再次编辑，未执行撤销。"; return false; }
         foreach (var change in _bulkUndo) SetEntryTranslation(change.Target, change.Target.Translation);
         RestoreEditorialUndo();
+        // 撤销后对应的应用记录退回待审核，允许重新领取；真正保存过的内容不会被撤销覆盖。
+        if (_bulkUndoAgentKeys is { Count: > 0 } undone && _session.Snapshot is { } current)
+        {
+            try
+            {
+                var job = _session.ActiveAgentJob;
+                if (job is not null) AgentSaveReconciliation.Revert(current, job, undone, "desktop");
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { }
+        }
+        _bulkUndoAgentKeys = null;
         _bulkUndo = null;
         PublishBulkChange();
         _session.Tasks.StatusMessage = "已撤销上次批量复用，保存后写回文件。";
         return true;
+    }
+
+    /// <summary>保存成功后弃用撤销计划并清空 Agent 对账：旧目标对象不再对应当前快照，人工撤销改为按身份重绑。</summary>
+    private void ClearUndoAfterSave()
+    {
+        _bulkUndoAgentKeys = null;
+        _bulkPlan = null;
+        _bulkCapture = null;
     }
 
     private void RebindSavedUndo(ProjectSnapshot snapshot, IReadOnlyList<BulkTranslationProposal> changes, bool edited)
@@ -209,6 +247,7 @@ public sealed partial class TranslationWorkspaceViewModel
         }
         _bulkUndo = rebound;
         _bulkUndoEdited = edited;
+        // 已保存的译文不能再由撤销回退到应用记录，只保留本次会话内新接受的条目供“未保存撤销”使用。
         UndoBulkCommand.NotifyCanExecuteChanged();
     }
 

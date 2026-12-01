@@ -101,6 +101,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
         if (_disposed) return;
         _disposed = true;
         Session.PropertyChanged -= OnSessionPropertyChanged;
+        Session.StopExternalChangeWatch();
         _editLease?.Dispose();
         TranslationWorkspace.PositionChanged -= OnTranslationPositionChanged;
         _messenger.UnregisterAll(this);
@@ -161,6 +162,7 @@ public sealed class MainViewModel : ObservableObject, IRecipient<NavigateToSourc
 
     private async Task<bool> ShutdownCoreAsync(CancellationToken cancellationToken)
     {
+        Session.StopExternalChangeWatch();
         await Tasks.CancelAndWaitAsync(cancellationToken);
         Session.UpdateLastTranslationPosition(
             TranslationWorkspace.SelectedItem?.Key ?? TranslationWorkspace.ScrollAnchor?.ItemId,

@@ -31,6 +31,12 @@ $file = Join-Path $package 'translation/results/first.jsonl'
 
 离线交付可以带回文件夹或重新打包的 ZIP，用 `agent import PROJECT LANGUAGE JOB PACKAGE` 导入。保持清单和只读文件原样，结果文件放入 translation/results。每次结果总量上限为 8 MiB，单行上限为 128 Ki 字符；大型项目分批提交。导入会比对本机任务登记，不从包内 permissions.json 读取写入授权。项目移动到另一路径后重新导出。
 
+完整成果可从桌面的离线结果入口选择任务文件夹或 ZIP，也可运行 `rls agent import-complete PROJECT LANGUAGE JOB PACKAGE`。路径及 Schema 以任务包中的 `schema/protocol.json` 为准。译文、额外文本、补丁、记忆和报告可以分批交付。导入输出包含逐项拒绝信息，修正失败项后可再次导入。补丁和自定义代码进入提案审阅，报告和提案内容不会执行。
+
+桌面、CLI 和 MCP 默认使用同一任务登记根目录。开发或便携安装可在三个进程启动前统一设置 `RLS_AGENT_REGISTRY`。
+
+导出时可选精简、标准或完整上下文。CLI 使用 `--context minimal|standard|full`，默认标准。此选项和文件、Label 等翻译目标筛选相互独立。
+
 ## 任务生命周期
 
 - 共享字符串以原文哈希建立单一目标，对白以 TL 相对路径和 Ren’Py 标识定位。批次按剧情顺序和文本规模构建，sceneEvidence 给出同一 Label 内邻近场景声明的源码线索。通过上下文图、源文件、已有译文、引用位置和边界参考还原菜单及条件分支。无法静态确定的跳转留待审阅。

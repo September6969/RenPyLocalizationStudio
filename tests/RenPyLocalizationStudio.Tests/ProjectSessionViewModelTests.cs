@@ -274,9 +274,11 @@ public sealed partial class ProjectSessionViewModelTests
     private static ProjectSessionViewModel CreateTranslationSession(string root)
     {
         var fileSystem = new FileSystemService();
+        // 测试一律使用隔离的任务登记目录，绝不读写真实用户目录中的 Agent 任务。
         return new ProjectSessionViewModel(new ProjectAnalysisService(fileSystem), new ProjectCatalogService(fileSystem),
             new ProjectWriter(fileSystem), new NullFileDialogService(), new AcceptConfirmationService(),
-            new AppSettingsStore(Path.Combine(root, "settings.json")), new FixedThemeService(), new TaskCenterViewModel())
+            new AppSettingsStore(Path.Combine(root, "settings.json")), new FixedThemeService(), new TaskCenterViewModel(),
+            agentRegistry: new RenPyLocalizationStudio.App.Services.AgentJobRegistry(Path.Combine(root, "agent-registry")))
         { ProjectPath = root, Language = "schinese" };
     }
 

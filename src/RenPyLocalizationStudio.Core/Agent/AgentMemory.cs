@@ -51,6 +51,10 @@ public sealed class AgentMemory
         return Convert.ToInt64(command.ExecuteScalar());
     }
 
+    /// <summary>当前生效（已确认且未被替代）的记忆条目，可用于翻译上下文与质量检查。</summary>
+    public IReadOnlyList<MemoryProposal> Current() =>
+        List().Where(row => row.Current && row.Confirmed).Select(row => row.Proposal).ToArray();
+
     public IReadOnlyList<MemoryRevision> List()
     {
         if (!File.Exists(_path)) return [];

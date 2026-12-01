@@ -46,6 +46,7 @@ public sealed class AgentWorkspaceTests
             using (RenPyLocalizationStudio.Core.Services.ProjectWriteCoordination.MarkEditing(new(project.Root)))
                 await Assert.ThrowsAsync<IOException>(() => execution.ApplyAsync(snapshot, grant, default));
             var applied = await execution.ApplyAsync(snapshot, grant, default);
+
             Assert.Equal("applied", Assert.Single(applied.Files).State);
             var changed = await File.ReadAllBytesAsync(project.TlPath);
             await File.AppendAllTextAsync(project.TlPath, "\r\n# 人工补充\r\n");
@@ -155,6 +156,56 @@ public sealed class AgentWorkspaceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task CompleteOfflineImportRegistersProposalsAndIsolatesInvalidMembers(bool zip)
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl);
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var original = await File.ReadAllBytesAsync(project.TlPath);
+        var trial = Directory.CreateTempSubdirectory();
+        try
+        {
+            var folder = Path.Combine(trial.FullName, "package");
+            var registry = Path.Combine(trial.FullName, "registry");
+            var manifest = AgentPackage.Export(snapshot, folder, registry, 6000, false, "en", default);
+            var job = new AgentJob(registry, manifest.JobId);
+            var batch = AgentContext.Batches(snapshot, 6000, false, default).Single();
+            var target = Assert.Single(batch.Targets);
+            async Task Write(string relativePath, string content)
+            {
+                var path = Path.Combine(folder, relativePath);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                await File.WriteAllTextAsync(path, content);
+            }
+            await Write("translation/results/review.jsonl", JsonSerializer.Serialize(
+                new AgentResult(manifest.JobId, snapshot.Language, batch.Number, target.Key, "你好 [name]！", "依据上下文译出"),
+                new JsonSerializerOptions(JsonSerializerDefaults.Web)) + "\n{}\n");
+            await Write("patches/proposed/standard.json", """{"patch":{"kind":"DefaultLanguage","reason":"设置目标语言"}}""");
+            await Write("reports/broken.json", "{");
+            await Write("reports/valid.json", """{"findings":[]}""");
+            var package = folder;
+            if (zip)
+            {
+                package = Path.Combine(trial.FullName, "result.zip");
+                ZipFile.CreateFromDirectory(folder, package);
+            }
+
+            var result = await AgentResultPackage.ImportCompleteAsync(snapshot, job, package, default);
+            Assert.Equal(1, result.Translations.Accepted);
+            Assert.Equal(1, result.Translations.Rejected);
+            Assert.Single(job.Revisions());
+            Assert.Equal(2, result.Proposals.Registered);
+            Assert.Equal("reports/broken.json", Assert.Single(result.Proposals.Items, item => item.State == AgentProposalState.Rejected).File);
+            Assert.Single(new AgentExecution(job).PatchIds());
+            Assert.Single(result.Proposals.Reports);
+            Assert.Equal(original, await File.ReadAllBytesAsync(project.TlPath));
+            Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(project.TlPath)!, "zzz.rpy")));
+        }
+        finally { trial.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task PackageMatchesRegisteredTargetsAndRetainsStory(bool zip)
     {
         await using var project = await TestFiles.CreateProjectAsync(Source, Tl);
@@ -218,6 +269,43 @@ public sealed class AgentWorkspaceTests
             await File.AppendAllTextAsync(Path.Combine(project.Root, "game", "script.rpy"), "\n# 新版本");
             var changed = await TestFiles.AnalyzeAsync(project.Root);
             Assert.Throws<InvalidDataException>(() => job.Review(changed, path, true, default));
+        }
+        finally { output.Delete(true); }
+    }
+
+    [Fact]
+    public async Task CompletedRollbackDoesNotReplayWhenLaterBytesMatchOldWrite()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl, true, "\r\n");
+        var original = await File.ReadAllBytesAsync(project.TlPath);
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var output = Directory.CreateTempSubdirectory();
+        try
+        {
+            var registry = Path.Combine(output.FullName, "state");
+            var manifest = AgentPackage.Export(snapshot, Path.Combine(output.FullName, "job"), registry, 6000, false, "en", default);
+            var job = new AgentJob(registry, manifest.JobId);
+            var batch = AgentContext.Batches(snapshot, 6000, false, default).Single();
+            var target = Assert.Single(batch.Targets);
+            var row = new AgentResult(manifest.JobId, snapshot.Language, batch.Number, target.Key, "你好 [name]！", "对照原文");
+            using (var results = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(row, new JsonSerializerOptions(JsonSerializerDefaults.Web))))
+                Assert.Empty(job.Review(snapshot, results, true, default).Errors);
+            var execution = new AgentExecution(job);
+            var grant = execution.GrantTranslationSession(TimeSpan.FromMinutes(2));
+            var applied = await execution.ApplyAsync(snapshot, grant, default);
+            Assert.Equal("applied", Assert.Single(applied.Files).State);
+            var written = await File.ReadAllBytesAsync(project.TlPath);
+            Assert.NotEqual(original, written);
+
+            var rollback = await execution.RollbackAsync(snapshot, applied.Operation, grant, true, default);
+            Assert.Equal("rolled_back", Assert.Single(rollback.Files).State);
+            Assert.Equal(original, await File.ReadAllBytesAsync(project.TlPath));
+
+            // 后续编辑碰巧与旧操作的写后内容逐字节一致，旧操作也不能重复恢复文件。
+            await File.WriteAllBytesAsync(project.TlPath, written);
+            var repeat = await execution.RollbackAsync(snapshot, applied.Operation, grant, true, default);
+            Assert.Equal("conflict", Assert.Single(repeat.Files).State);
+            Assert.Equal(written, await File.ReadAllBytesAsync(project.TlPath));
         }
         finally { output.Delete(true); }
     }
