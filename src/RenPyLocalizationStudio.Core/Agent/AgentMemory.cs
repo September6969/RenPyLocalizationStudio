@@ -92,11 +92,14 @@ public sealed class AgentMemory
         transaction.Commit();
     }
 
-    public object Quality(ProjectSnapshot snapshot, CancellationToken token)
+    public object Quality(ProjectSnapshot snapshot, CancellationToken token) =>
+        Quality(token, TranslationReadSnapshot.Capture(snapshot), AgentEditorialTerms.Read(snapshot), List());
+
+    internal object Quality(CancellationToken token, IReadOnlyList<TranslationReadEntry> entries,
+        IReadOnlyList<GlossaryTerm> editorTerms, IReadOnlyList<MemoryRevision> memory)
     {
-        var terms = AgentEditorialTerms.Read(snapshot).Concat(List().Where(row => row.Current && row.Proposal.Kind == MemoryKind.Glossary)
+        var terms = editorTerms.Concat(memory.Where(row => row.Current && row.Proposal.Kind == MemoryKind.Glossary)
             .Select(row => new GlossaryTerm(row.Proposal.Name, row.Proposal.Value))).DistinctBy(term => term.Source, StringComparer.OrdinalIgnoreCase).ToArray();
-        var entries = TranslationReadSnapshot.Capture(snapshot);
         var structural = new TranslationQualityService().Check(entries, token);
         return new
         {

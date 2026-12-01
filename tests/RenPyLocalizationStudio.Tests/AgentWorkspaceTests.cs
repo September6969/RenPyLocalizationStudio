@@ -234,6 +234,60 @@ public sealed class AgentWorkspaceTests
     }
 
     [Fact]
+    public async Task ScopedContextOmitsUnrelatedSourceAndTranslationButKeepsTargetIdentity()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(
+            "label start:\n    e \"Selected line.\"\n    return\nlabel other:\n    e \"Unrelated same-file line.\"\n    return\n",
+            "# game/script.rpy:2\ntranslate schinese a:\n    # e \"Selected line.\"\n    e \"\"\n" +
+            "# game/script.rpy:5\ntranslate schinese b:\n    # e \"Unrelated same-file line.\"\n    e \"同文件无关译文\"\n");
+        var extra = Path.Combine(project.Root, "game", "other.rpy");
+        await File.WriteAllTextAsync(extra, "label separate:\n    e \"Unrelated source file.\"\n    return\n");
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var trial = Directory.CreateTempSubdirectory();
+        try
+        {
+            var registry = Path.Combine(trial.FullName, "registry");
+            string? key = null;
+            foreach (var range in Enum.GetValues<AgentContextRange>())
+            {
+                var scope = new AgentExportScope(Label: "start", Range: range);
+                var path = Path.Combine(trial.FullName, range.ToString());
+                var manifest = AgentPackage.Export(snapshot, path, registry, 6000, false, "en", default, scope);
+                Assert.Equal(1, manifest.TargetCount);
+                var target = Assert.Single(AgentContext.Batches(snapshot, 6000, false, default, scope).Single().Targets);
+                key ??= target.Key;
+                Assert.Equal(key, target.Key);
+
+                var source = string.Concat(Directory.GetFiles(Path.Combine(path, "context", "source"), "*.txt").Select(File.ReadAllText));
+                Assert.Contains("Selected line.", source);
+                var translations = (await File.ReadAllLinesAsync(Path.Combine(path, "context", "translations.jsonl")))
+                    .Select(line =>
+                    {
+                        using var document = JsonDocument.Parse(line);
+                        return document.RootElement.GetProperty("translation").GetString();
+                    }).ToArray();
+                if (range == AgentContextRange.Full)
+                {
+                    Assert.Contains("Unrelated same-file line.", source);
+                    Assert.Contains("Unrelated source file.", source);
+                    Assert.Contains("同文件无关译文", translations);
+                }
+                else
+                {
+                    Assert.DoesNotContain("Unrelated", source);
+                    Assert.DoesNotContain("同文件无关译文", translations);
+                    Assert.False(File.Exists(Path.Combine(path, "extra_text", "candidates.jsonl")));
+                }
+                var job = new AgentJob(registry, manifest.JobId);
+                var row = new AgentResult(manifest.JobId, snapshot.Language, 1, target.Key, "选中的译文", "覆盖范围验证");
+                using var input = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(row, AgentPackage.Json));
+                Assert.Empty(job.Review(snapshot, input, false, default).Errors);
+            }
+        }
+        finally { trial.Delete(true); }
+    }
+
+    [Fact]
     public async Task ReviewUsesPrivateBaselineAndSubmissionIsIdempotent()
     {
         await using var project = await TestFiles.CreateProjectAsync(Source, Tl);

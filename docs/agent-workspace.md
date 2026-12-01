@@ -35,7 +35,7 @@ $file = Join-Path $package 'translation/results/first.jsonl'
 
 桌面、CLI 和 MCP 默认使用同一任务登记根目录。开发或便携安装可在三个进程启动前统一设置 `RLS_AGENT_REGISTRY`。
 
-导出时可选精简、标准或完整上下文。CLI 使用 `--context minimal|standard|full`，默认标准。此选项和文件、Label 等翻译目标筛选相互独立。
+导出时可选精简、标准或完整上下文。CLI 使用 `--context minimal|standard|full`，默认标准。此选项和文件、Label 等翻译目标筛选相互独立。精简和标准默认给出带行号的相关源码片段，标准还包含关联节点、分支、相关译文、记忆和静态质量报告。完整模式将附加全项目源码、完整剧情图、所有已有译文、额外文本候选和补丁。请按交付对象选择可以共享的范围。
 
 ## 任务生命周期
 
