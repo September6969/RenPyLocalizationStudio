@@ -72,8 +72,8 @@ public sealed class AgentJobRegistry
         try
         {
             var checkpoint = job.WriteCheckpoint();
-            var changed = snapshot.TlDocuments.Where(document => Hash(document.File.FullPath) != document.File.Sha256).ToArray();
-            return checkpoint == 0 && changed.Length == 0 ? null : new(checkpoint, changed.Select(document => document.RelativePath).ToArray(), DateTime.UtcNow);
+            var changed = snapshot.TlDocuments.Where(document => HasChanged(document)).ToArray();
+            return changed.Length == 0 ? null : new(checkpoint, changed.Select(document => document.RelativePath).ToArray(), DateTime.UtcNow);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or Microsoft.Data.Sqlite.SqliteException)
         {
@@ -83,7 +83,10 @@ public sealed class AgentJobRegistry
 
     /// <summary>普通项目（无 Agent 任务）的外部写入检测，沿用分析时的文件哈希。</summary>
     public IReadOnlyList<string> Probe(ProjectSnapshot snapshot) =>
-        snapshot.TlDocuments.Where(document => Hash(document.File.FullPath) != document.File.Sha256).Select(document => document.RelativePath).ToArray();
+        snapshot.TlDocuments.Where(document => HasChanged(document)).Select(document => document.RelativePath).ToArray();
+
+    private static bool HasChanged(TlDocument document) =>
+        Hash(document.File.FullPath) != (string.IsNullOrEmpty(document.BaselineSha256) ? document.File.Sha256 : document.BaselineSha256);
 
     private static string? Hash(string path)
     {

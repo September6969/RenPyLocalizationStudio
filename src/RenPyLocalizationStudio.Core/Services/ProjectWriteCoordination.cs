@@ -7,7 +7,7 @@ namespace RenPyLocalizationStudio.Core.Services;
 /// <summary>
 /// 项目写入协调：编辑租约与外部写入共用同一个互斥文件（writer.lock）。
 /// 桌面编辑只在持有该锁的瞬间声明“有未保存编辑”，外部写入在拿到同一把锁后才检查租约，
-/// 因此不存在“检查通过 → 另一进程开始编辑 → 覆盖”的窗口。锁按项目 game 目录的身份（含卷序列号）命名。
+/// 因此不存在“检查通过 → 另一进程开始编辑 → 覆盖”的窗口。锁按项目 game 目录的规范化路径和卷序列号命名。
 /// </summary>
 public static class ProjectWriteCoordination
 {
@@ -24,7 +24,7 @@ public static class ProjectWriteCoordination
         }
     }
 
-    /// <summary>锁目录：按 game 目录规范化大写路径与卷身份哈希，重命名父目录或大小写差异不会产生两把锁。</summary>
+    /// <summary>锁目录：按 game 目录规范化大写路径与卷身份哈希。</summary>
     internal static string DirectoryFor(ProjectRoot project)
     {
         // Agent 锁根目录可经 RLS_AGENT_LOCK_ROOT 覆盖；默认位于用户本地应用数据。
@@ -42,7 +42,7 @@ public static class ProjectWriteCoordination
     private static extern bool GetVolumeInformation(string rootPathName, StringBuilder? volumeNameBuffer, int volumeNameSize,
         out uint volumeSerialNumber, out uint maximumComponentLength, out uint fileSystemFlags, StringBuilder? fileSystemNameBuffer, int fileSystemNameSize);
 
-    /// <summary>卷序列号 + 卷根路径：同一物理项目经不同盘符或联接别名访问时仍映射到同一把锁。</summary>
+    /// <summary>读取路径所在卷的序列号，区分复用同一盘符的不同卷。</summary>
     private static string VolumeSerial(string path)
     {
         try
@@ -67,15 +67,19 @@ public static class ProjectWriteCoordination
     /// <summary>测试与进程模拟使用：在指定项目锁目录、以指定 PID 写出租约，验证残留清理与跨进程判定。</summary>
     internal static IDisposable MarkEditingForTest(ProjectRoot project, int pid) => MarkEditing(DirectoryFor(project), pid);
 
-    private static IDisposable MarkEditing(string directory, int pid)
+    public static IDisposable? TryMarkEditing(ProjectRoot project)
     {
-        using (OpenWriterLock(directory, TimeSpan.FromMinutes(1), CancellationToken.None))
-        {
-            var path = Path.Combine(directory, $"editor-{pid}-{Guid.NewGuid():N}.lock");
-            File.WriteAllText(path, pid.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            if (pid == Environment.ProcessId) BeginHeartbeat(directory);
-            return new EditLease(path);
-        }
+        try { return MarkEditing(DirectoryFor(project), Environment.ProcessId, TimeSpan.Zero); }
+        catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33) { return null; }
+    }
+
+    private static IDisposable MarkEditing(string directory, int pid, TimeSpan? timeout = null)
+    {
+        using var writer = OpenWriterLock(directory, timeout ?? TimeSpan.FromMinutes(1), CancellationToken.None);
+        var path = Path.Combine(directory, $"editor-{pid}-{Guid.NewGuid():N}.lock");
+        File.WriteAllText(path, pid.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (pid == Environment.ProcessId) BeginHeartbeat(directory);
+        return new EditLease(path);
     }
 
     /// <summary>

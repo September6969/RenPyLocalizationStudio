@@ -53,6 +53,8 @@ $file = Join-Path $package 'translation/results/first.jsonl'
 
 `changes apply PROJECT LANGUAGE JOB` 默认为预览。追加 `--execute` 后，程序取得跨进程项目锁，重新分析、验证基线及授权，再由现有保存器逐文件提交。`patch apply PROJECT LANGUAGE JOB PROPOSAL_ID` 遵循同样的显式执行规则。已有未保存桌面译文会阻止外部写入。
 
+桌面尝试编辑时若正在进行外部写入，会显示状态提示并恢复原内容。写入完成后，如检测到当前译文快照已过期，请重新加载或使用外部差异合并。逐文件成功保存后才更新实际应用记录。待审核提案即使位于同一个已保存文件中，也会继续等待审阅。
+
 每个文件在写入前记录原始字节和写前、写后哈希。异常退出后先查看 `agent report`，再运行 `changes rollback PROJECT LANGUAGE JOB OPERATION` 查看逐文件状态。加 `--execute` 仅恢复仍与本次写后哈希匹配的文件；本次新建的补丁改名保留为备份。已有后续修改的文件返回 conflict。桌面“总览与记录”也可预览并确认回滚。
 
 ## MCP stdio

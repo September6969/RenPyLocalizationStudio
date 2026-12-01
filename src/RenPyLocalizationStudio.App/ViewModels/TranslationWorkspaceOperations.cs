@@ -166,6 +166,7 @@ public sealed partial class TranslationWorkspaceViewModel
         { _session.Tasks.StatusMessage = "译文或项目已变化，请刷新批量预览。"; return false; }
         var planItems = _bulkPlan.ToHashSet();
         if (selected.Count == 0 || selected.Any(p => !p.CanApply || !planItems.Contains(p))) return false;
+        if (!_session.TryBeginTranslationEdit()) return false;
         var changes = selected.DistinctBy(p => p.Target.Id).ToArray();
         foreach (var change in changes) SetEntryTranslation(change.Target, change.Translation!);
         _bulkUndo = changes;
@@ -203,6 +204,7 @@ public sealed partial class TranslationWorkspaceViewModel
         if (_bulkUndo is null || _session.Tasks.IsBusy) return false;
         if (_bulkUndoEdited || _bulkUndo.Any(p => (p.Target.Shared?.Translation ?? p.Target.Unit!.TranslationText) != p.Translation || p.Target.Shared?.HasConflict == true))
         { _session.Tasks.StatusMessage = "批量目标已被再次编辑，未执行撤销。"; return false; }
+        if (!_session.TryBeginTranslationEdit()) return false;
         foreach (var change in _bulkUndo) SetEntryTranslation(change.Target, change.Target.Translation);
         RestoreEditorialUndo();
         // 撤销后对应的应用记录退回待审核，允许重新领取；真正保存过的内容不会被撤销覆盖。

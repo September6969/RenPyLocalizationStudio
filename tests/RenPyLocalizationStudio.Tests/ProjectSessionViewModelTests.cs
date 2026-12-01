@@ -271,6 +271,67 @@ public sealed partial class ProjectSessionViewModelTests
         Assert.True(session.HasUnsavedChanges);
     }
 
+    [Fact]
+    public async Task 桌面开始编辑前协调独立写入进程并拒绝过期快照()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(
+            "label start:\n    return\n",
+            "translate schinese strings:\n    old \"First\"\n    new \"\"\n");
+        var session = CreateTranslationSession(project.Root);
+        using var workspace = new TranslationWorkspaceViewModel(session, new EmptyPreviewService());
+        await session.AnalyzeAsync();
+        workspace.ViewMode = TranslationViewMode.Strings;
+        workspace.SelectedItem = Assert.Single(workspace.VisibleItems);
+        var root = new ProjectRoot(project.Root);
+        var writerLock = Path.Combine(ProjectWriteCoordination.LockDirectory(root), "writer.lock");
+        var runtime = Path.Combine(AppContext.BaseDirectory, "RenPyLocalizationStudio.Tests.runtimeconfig.json");
+        var helper = Path.Combine(AppContext.BaseDirectory, "RenPyLocalizationStudio.ProcessTestHelper.dll");
+        var start = new System.Diagnostics.ProcessStartInfo("dotnet")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true
+        };
+        foreach (var arg in new[] { "exec", "--runtimeconfig", runtime, helper, "hold-writer", writerLock })
+            start.ArgumentList.Add(arg);
+        using var child = System.Diagnostics.Process.Start(start)!;
+        var timeout = TimeSpan.FromSeconds(15);
+        try
+        {
+            Assert.Equal("locked", await child.StandardOutput.ReadLineAsync().WaitAsync(timeout));
+            workspace.Inspector.TranslationText = "不应进入内存";
+            Assert.Equal(string.Empty, workspace.Inspector.TranslationText);
+            Assert.False(session.HasUnsavedChanges);
+            Assert.Contains("正在写入", session.Tasks.StatusMessage);
+            await File.WriteAllTextAsync(project.TlPath,
+                "translate schinese strings:\n    old \"First\"\n    new \"另一进程写入\"\n");
+            await child.StandardInput.WriteLineAsync();
+            await child.StandardInput.FlushAsync();
+            await child.WaitForExitAsync().WaitAsync(timeout);
+            Assert.Equal(0, child.ExitCode);
+
+            workspace.Inspector.TranslationText = "过期快照";
+            Assert.False(session.HasUnsavedChanges);
+            Assert.True(session.HasExternalChange);
+
+            Assert.True(await session.ReloadExternalAsync());
+            workspace.SelectedItem = Assert.Single(workspace.VisibleItems);
+            workspace.Inspector.TranslationText = "重新加载后编辑";
+            Assert.True(session.HasUnsavedChanges);
+            Assert.Throws<IOException>(() => ProjectWriteCoordination.CheckEditors(root));
+            await session.SaveAsync(false);
+            Assert.False(session.HasUnsavedChanges);
+            ProjectWriteCoordination.CheckEditors(root);
+            Assert.Contains("重新加载后编辑", await File.ReadAllTextAsync(project.TlPath));
+        }
+        finally
+        {
+            session.EndTranslationEdit();
+            if (!child.HasExited) child.Kill(true);
+        }
+    }
+
     private static ProjectSessionViewModel CreateTranslationSession(string root)
     {
         var fileSystem = new FileSystemService();

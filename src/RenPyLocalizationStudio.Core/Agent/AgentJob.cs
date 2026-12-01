@@ -85,7 +85,7 @@ public sealed class AgentJob
     }
 
     private AgentReview ValidateRows(ProjectSnapshot snapshot, IEnumerable<AgentResult> incoming, bool submit, CancellationToken token,
-        HashSet<string>? committed = null, bool allowPartial = false)
+        HashSet<string>? committed = null, bool allowPartial = false, IReadOnlyDictionary<string, AgentApplicationEntry>? applications = null)
     {
         if (AgentPackage.ProjectId(snapshot) != Manifest.ProjectId || snapshot.Language != Manifest.Language)
             throw new InvalidDataException("项目或目标语言不匹配。");
@@ -94,7 +94,7 @@ public sealed class AgentJob
         if (sources.Count != snapshot.Sources.Count || snapshot.Sources.Any(source => sources.GetValueOrDefault(source.RelativePath) != source.File.Sha256))
             throw new InvalidDataException("任务创建后项目源码已变化，请重新导出任务。");
         var targets = _targets.Value;
-        var current = _indices.GetValue(snapshot, project => TranslationReadSnapshot.Capture(project).ToLookup(TranslationIdentity.Key, StringComparer.Ordinal));
+        var current = ReadIndex(snapshot);
         var changes = new List<AgentChange>();
         var errors = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -119,15 +119,16 @@ public sealed class AgentJob
             {
                 var row = rows[0];
                 IEnumerable<TranslationUnit> definitions = row.Shared is { } shared ? shared.Definitions : [row.Unit!];
+                var application = applications?.GetValueOrDefault(result.Key);
+                var recorded = application?.Translation == result.Translation &&
+                    application.State is AgentApplicationState.Applied or AgentApplicationState.Proofread;
                 var states = definitions.Select(unit => (Current: unit.TranslationText,
-                    Applied: unit.TranslationText == result.Translation && committed.Contains(unit.FilePath))).ToArray();
+                    Applied: unit.TranslationText == result.Translation && !unit.IsDirty &&
+                        (recorded || committed.Contains(unit.FilePath)))).ToArray();
                 if (states.Length > 0 && states.All(state => state.Applied)) continue;
                 if (row.Shared is not null && states.Any(state => state.Applied) &&
                     states.All(state => state.Applied || state.Current == entry.Target.Baseline))
                     rows[0] = row with { Conflict = false, Translation = entry.Target.Baseline };
-                // 未落盘但已登记（待审核/已接受/已回滚，回滚已恢复原基线）：按登记的译文复核。
-                else if (row.Shared is null && row.Translation == entry.Target.Baseline && committed.Contains(row.Unit!.FilePath))
-                    rows[0] = row with { Translation = result.Translation };
             }
             if (rows.Length != 1 || !rows[0].Writable || rows[0].Conflict || rows[0].Raw ||
                 rows[0].Original != entry.Target.Original || rows[0].Translation != entry.Target.Baseline ||
@@ -271,9 +272,9 @@ public sealed class AgentJob
         AgentApplications.Create(db);
         AgentApplications.CreateAudit(db);
         var records = new AgentApplications(db);
-        var added = 0;
         using var transaction = db.BeginTransaction();
         var recordsByKey = records.List(keys: keys).ToDictionary(entry => entry.Key, StringComparer.Ordinal);
+        var pending = new List<(AgentApplyCondition, string)>();
         foreach (var revision in revisions)
         {
             if (!_targets.Value.TryGetValue(revision.Key, out var trusted)) continue;
@@ -286,17 +287,16 @@ public sealed class AgentJob
                     // 当前修订没有变化时，保留已审核或已应用的状态。
                     if (recordsByKey.TryGetValue(revision.Key, out var current) && current.Revision == revision.Revision)
                         continue;
-                    records.Set(condition, revision.Translation, "submitted", AgentApplicationState.Pending);
-                    added++;
+                    pending.Add((condition, revision.Translation));
                     break;
                 case "retry":
                     // 回滚后重领：只把已回滚（仍在应用记录中）的条目重新登记为已提交，不改写修订存储中的标签。
                     if (!recordsByKey.TryGetValue(revision.Key, out var rolled) || rolled.State != AgentApplicationState.RolledBack) continue;
-                    records.Set(condition, revision.Translation, "submitted", AgentApplicationState.Pending);
-                    added++;
+                    pending.Add((condition, revision.Translation));
                     break;
             }
         }
+        var added = records.RegisterPending(Manifest.JobId, Manifest.Language, pending);
         transaction.Commit();
         return added;
     }
@@ -355,24 +355,16 @@ public sealed class AgentJob
     }
 
     internal void RecordApplicationOutcome(string key, AgentApplicationEntry entry, AgentApplicationState state, string action, string source, string? detail, Guid? operation = null)
-        => RecordApplicationOutcomes([(entry, state, action, detail)], source, operation);
+        => RecordApplicationOutcomes([new(entry, state, action, detail)], source, operation);
 
-    internal void RecordApplicationOutcomes(IReadOnlyList<(AgentApplicationEntry Entry, AgentApplicationState State, string Action, string? Detail)> outcomes,
+    internal void RecordApplicationOutcomes(IReadOnlyList<AgentApplicationUpdate> outcomes,
         string source, Guid? operation = null)
     {
         if (outcomes.Count == 0) return;
         using var db = new AgentExecution(this).Open();
         AgentApplications.Create(db);
         AgentApplications.CreateAudit(db);
-        var records = new AgentApplications(db);
-        using var transaction = db.BeginTransaction();
-        foreach (var (entry, state, action, detail) in outcomes)
-        {
-            records.Set(new AgentApplyCondition(entry.Key, entry.Original, entry.Baseline, TranslationIdentity.Hash(entry.Original), Manifest.JobId,
-                Manifest.Language, entry.Revision), entry.Translation, source, state, detail, operation?.ToString("N"));
-            records.Audit(entry.Key, action, detail ?? source);
-        }
-        transaction.Commit();
+        new AgentApplications(db).Update(outcomes, source, operation?.ToString("N"));
     }
 
     internal void InvalidateApplications(string language, IEnumerable<string> keys)
@@ -400,24 +392,19 @@ public sealed class AgentJob
         using var db = new AgentExecution(this).Open();
         var records = new AgentApplications(db);
         var entries = records.List(keys: selected).ToDictionary(entry => entry.Key, StringComparer.Ordinal);
-        using var transaction = db.BeginTransaction();
-        var accepted = new List<string>();
+        var accepted = new List<AgentApplicationUpdate>();
         foreach (var key in selected)
         {
-            if (!entries.TryGetValue(key, out var entry) || !_targets.Value.TryGetValue(key, out var trusted)) continue;
-            if (entry.State is AgentApplicationState.Applied or AgentApplicationState.Partial or AgentApplicationState.Proofread)
-            {
-                records.Audit(key, "accept", $"已有应用记录：{AgentApplicationText.Describe(entry.State)}");
-                continue;
-            }
-            records.Set(new AgentApplyCondition(key, trusted.Target.Original, trusted.Target.Baseline, trusted.Target.OriginalHash,
-                Manifest.JobId, Manifest.Language, entry.Revision), entry.Translation, source, AgentApplicationState.Accepted);
-            records.Audit(key, "accept", source);
-            accepted.Add(key);
+            if (!entries.TryGetValue(key, out var entry) || !_targets.Value.ContainsKey(key) ||
+                entry.State is AgentApplicationState.Accepted or AgentApplicationState.Applied or AgentApplicationState.Partial or AgentApplicationState.Proofread) continue;
+            accepted.Add(new(entry, AgentApplicationState.Accepted, "accept", null));
         }
-        if (accepted.Count > 0) records.Audit(string.Join(",", accepted), "accept", source);
-        transaction.Commit();
+        AgentApplications.CreateAudit(db);
+        records.Update(accepted, source, null);
     }
+
+    internal ILookup<string, TranslationReadEntry> ReadIndex(ProjectSnapshot snapshot) =>
+        _indices.GetValue(snapshot, project => TranslationReadSnapshot.Capture(project).ToLookup(TranslationIdentity.Key, StringComparer.Ordinal));
 
     public AgentReview PreviewSubmitted(ProjectSnapshot snapshot, CancellationToken token)
     {
@@ -426,7 +413,11 @@ public sealed class AgentJob
         if (current.Length == 0) return new([], []);
         var incoming = current.Select(row => new AgentResult(Manifest.JobId, Manifest.Language, row.Batch,
             row.Key, row.Translation, row.Reason));
-        return ValidateRows(snapshot, incoming, false, token, new AgentExecution(this).CommittedDocuments(snapshot));
+        var execution = new AgentExecution(this);
+        using var db = execution.Open();
+        var applications = new AgentApplications(db).List(AgentApplicationState.Applied, alternateState: AgentApplicationState.Proofread)
+            .ToDictionary(entry => entry.Key, StringComparer.Ordinal);
+        return ValidateRows(snapshot, incoming, false, token, execution.CommittedDocuments(snapshot), applications: applications);
     }
 
     public void Decide(string key, long selectedRevision, long expectedCurrent, bool accept)

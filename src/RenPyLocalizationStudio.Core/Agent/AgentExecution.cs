@@ -173,11 +173,11 @@ public sealed partial class AgentExecution
             throw new InvalidDataException("项目路径在应用过程中发生变化。");
         var review = _job.PreviewSubmitted(fresh, token);
         if (review.Errors.Count > 0) throw new InvalidDataException(string.Join("\n", review.Errors.Take(20)));
-        var rows = TranslationReadSnapshot.Capture(fresh).ToDictionary(TranslationIdentity.Key, StringComparer.Ordinal);
+        var rows = _job.ReadIndex(fresh);
         // 只有真正需要写盘的条目进入保存计划并记为已接受；其余保持待审核，避免产生“已应用”的假记录。
         var planned = review.Changes.Where(change =>
         {
-            var row = rows[change.Key];
+            var row = rows[change.Key].Single();
             return row.Shared is not null
                 ? row.Shared.Definitions.Any(definition => definition.TranslationText != change.After)
                 : row.Unit!.TranslationText != change.After;
@@ -197,7 +197,7 @@ public sealed partial class AgentExecution
         _job.AcceptApplications(fresh, planned.Select(change => change.Key), "cli");
         foreach (var change in planned)
         {
-            var row = rows[change.Key];
+            var row = rows[change.Key].Single();
             if (row.Shared != null) row.Shared.Unify(change.After);
             else { row.Unit!.TranslationText = change.After; row.Unit.IsDirty = true; }
         }
@@ -216,18 +216,18 @@ public sealed partial class AgentExecution
             // 写盘后必须记录写后哈希与提交位，否则该文件会被永久判为“未应用”。
             AfterCommit = request => MarkCommitted(db, fresh, op, request)
         };
-        var result = await writer.ExecuteAsync(new(fresh, false, false), new Progress<ToolOperationProgress>(), token).ConfigureAwait(false);
+        var result = await writer.ExecuteAsync(new(fresh, false, false) { TrackAgentTranslations = true }, new Progress<ToolOperationProgress>(), token).ConfigureAwait(false);
         var plannedKeys = planned.Select(change => change.Key).ToArray();
         var outcome = AgentSaveReconciliation.Reconcile(fresh, _job, plannedKeys,
-            AgentSaveReconciliation.FromSummary(result.Value?.Files ?? [], plannedKeys, fresh),
+            AgentSaveReconciliation.FromSummary(result.Value?.Files ?? [], fresh),
             result.Status == OperationStatus.Cancelled, "cli", op);
         var diagnostics = result.Diagnostics.ToList();
-        if (outcome.Status is "partial" or "failed")
+        if (outcome.Status is "partial" or "failed" || outcome.Invalidated.Count > 0)
             diagnostics.Add(new Diagnostic(DiagnosticSeverity.Error, "AGENT_APPLY_INCOMPLETE",
-                $"本次应用未覆盖全部条目：成功 {outcome.Applied.Count}，失败 {outcome.Failed.Count}。", Category: DiagnosticCategory.FileSystem));
+                $"本次应用未覆盖全部条目：成功 {outcome.Applied.Count}，失败 {outcome.Failed.Count}，失效 {outcome.Invalidated.Count}。", Category: DiagnosticCategory.FileSystem));
         var files = InspectFiles(db, fresh, op);
         if (files.Any(file => file.State == "applied")) AgentJob.AdvanceCheckpoint(AgentJob.RegistryForDirectory(_job.DirectoryPath), _job.Manifest.JobId);
-        return new AgentExecutionReport(op, files, diagnostics) { Applications = _job.Applications() };
+        return new AgentExecutionReport(op, files, diagnostics) { Applications = outcome.Entries };
     }
 
     private async Task<ProjectSnapshot> AnalyzeAsync(ProjectSnapshot snapshot, CancellationToken token)
@@ -418,47 +418,54 @@ public sealed partial class AgentExecution
             // 授权回滚只还原内容仍等于写后哈希的文件；人工回滚沿用既有判定，两者都不会二次处理已登记回滚的文件。
             var diagnostics = new List<Diagnostic>();
             var restored = new List<string>();
-            foreach (var outcome in files.Where(f => execute && f.State == "applied"))
+            try
             {
-                token.ThrowIfCancellationRequested();
-                if (!human) Authorize(db, session, required);
-                ProjectWriteCoordination.CheckEditors(root);
-                using var query = db.CreateCommand();
-                query.CommandText = """
-                    SELECT before,after_hash,EXISTS(SELECT 1 FROM created_file WHERE op=$op AND path=$path)
-                    FROM file_intent WHERE op=$op AND path=$path
-                    """;
-                query.Parameters.AddWithValue("$op", op.ToString("N"));
-                query.Parameters.AddWithValue("$path", outcome.File);
-                using var reader = query.ExecuteReader();
-                if (!reader.Read()) throw new InvalidDataException("缺少文件日志。");
-                var request = new AtomicWriteRequest(AllowedTarget(fresh, outcome.File), (byte[])reader[0], reader.GetString(1));
-                var created = reader.GetBoolean(2);
-                reader.Close();
-                if (created)
+                foreach (var outcome in files.Where(f => execute && f.State == "applied"))
                 {
-                    var backup = _files.ValidateProjectPath(request.Target.Root, request.Target.RelativePath + $".{op:N}.rls.bak");
-                    if (backup.Value == null) throw new InvalidDataException("回滚备份位置无效。");
-                    var moved = await _files.MoveAsync(new(request.Target, backup.Value, request.ExpectedSha256!),
-                        new Progress<ToolOperationProgress>(), token).ConfigureAwait(false);
-                    diagnostics.AddRange(moved.Diagnostics);
-                    if (!moved.IsSuccess) continue;
+                    token.ThrowIfCancellationRequested();
+                    if (!human) Authorize(db, session, required);
+                    ProjectWriteCoordination.CheckEditors(root);
+                    using var query = db.CreateCommand();
+                    query.CommandText = """
+                        SELECT before,after_hash,EXISTS(SELECT 1 FROM created_file WHERE op=$op AND path=$path)
+                        FROM file_intent WHERE op=$op AND path=$path
+                        """;
+                    query.Parameters.AddWithValue("$op", op.ToString("N"));
+                    query.Parameters.AddWithValue("$path", outcome.File);
+                    using var reader = query.ExecuteReader();
+                    if (!reader.Read()) throw new InvalidDataException("缺少文件日志。");
+                    var request = new AtomicWriteRequest(AllowedTarget(fresh, outcome.File), (byte[])reader[0], reader.GetString(1));
+                    var created = reader.GetBoolean(2);
+                    reader.Close();
+                    if (created)
+                    {
+                        var backup = _files.ValidateProjectPath(request.Target.Root, request.Target.RelativePath + $".{op:N}.rls.bak");
+                        if (backup.Value == null) throw new InvalidDataException("回滚备份位置无效。");
+                        var moved = await _files.MoveAsync(new(request.Target, backup.Value, request.ExpectedSha256!),
+                            new Progress<ToolOperationProgress>(), token).ConfigureAwait(false);
+                        diagnostics.AddRange(moved.Diagnostics);
+                        if (!moved.IsSuccess) continue;
+                    }
+                    else
+                    {
+                        var result = await _files.AtomicWriteAsync(request, new Progress<ToolOperationProgress>(), token).ConfigureAwait(false);
+                        diagnostics.AddRange(result.Diagnostics);
+                        if (!result.IsSuccess) continue;
+                    }
+                    query.CommandText = "UPDATE file_intent SET rolled_back=1 WHERE op=$op AND path=$path";
+                    query.ExecuteNonQuery();
+                    restored.Add(outcome.File);
                 }
-                else
-                {
-                    var result = await _files.AtomicWriteAsync(request, new Progress<ToolOperationProgress>(), token).ConfigureAwait(false);
-                    diagnostics.AddRange(result.Diagnostics);
-                    if (!result.IsSuccess) continue;
-                }
-                query.CommandText = "UPDATE file_intent SET rolled_back=1 WHERE op=$op AND path=$path";
-                query.ExecuteNonQuery();
-                restored.Add(outcome.File);
+            }
+            finally
+            {
+                // 对账已还原的文件，即使后续文件因取消或撤权未提交。
+                if (execute && (restored.Count > 0 || files.Any(file => file.State == "rolled_back")))
+                    MarkRolledBack(db, fresh, op, files, restored);
+                if (restored.Count > 0)
+                    AgentJob.AdvanceCheckpoint(AgentJob.RegistryForDirectory(_job.DirectoryPath), _job.Manifest.JobId);
             }
             var report = InspectFiles(db, fresh, op);
-            // 人工回滚与授权 CLI 回滚走同一对账：只有实际还原的文件所涉、且确实由本次操作写入的条目才退回待办并重新领取。
-            // 对账发生在回滚已写盘之后：授权随之撤销也须补完记录，且对账本身不再接受会话、不再开始任何文件写入。
-            if (execute) MarkRolledBack(db, fresh, op, report, restored);
-            if (execute) AgentJob.AdvanceCheckpoint(AgentJob.RegistryForDirectory(_job.DirectoryPath), _job.Manifest.JobId);
             return new AgentExecutionReport(op, report, diagnostics) { Applications = _job.Applications() };
         }, token).ConfigureAwait(false);
     }

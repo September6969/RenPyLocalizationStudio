@@ -171,13 +171,37 @@ public sealed class AgentLifecycleTests
             var revert = AgentSaveReconciliation.Revert(snapshot, job, keys, "desktop");
             Assert.Equal(keys.Length, revert.Reverted.Count);
             Assert.All(job.Applications(), entry => Assert.Equal(AgentApplicationState.Pending, entry.State));
-            // 随后成功保存 → 已应用；已保存条目不能当作未保存的接受来撤销。
-            job.AcceptApplications(snapshot, keys, "desktop");
+            var selected = targets.Single(target => target.Original.Contains("[name]", StringComparison.Ordinal));
+            var unreviewed = Assert.Single(keys, key => key != selected.Key);
+            var translation = job.Applications().Single(entry => entry.Key == selected.Key).Translation;
+            job.AcceptApplications(snapshot, [selected.Key], "desktop");
+            var unit = snapshot.TranslationUnits.Single(item => item.Identifier == "hello_a");
+            unit.TranslationText = translation;
+            unit.IsDirty = true;
+            var writer = new ProjectWriter(new Core.Services.FileSystemService());
+            var commit = await writer.ExecuteAsync(new(snapshot, false, false) { TrackAgentTranslations = true },
+                new Progress<Core.Services.ToolOperationProgress>(), default);
+            Assert.True(commit.IsSuccess);
             var saved = AgentSaveReconciliation.Reconcile(snapshot, job, keys,
-                [new AgentSaveReconciliation.FileRecord(path, true, false, false, null)], false, "desktop");
+                AgentSaveReconciliation.FromSummary(commit.Value!.Files, snapshot), false, "desktop");
             Assert.Equal("applied", saved.Status);
-            Assert.All(job.Applications(), entry => Assert.Equal(AgentApplicationState.Applied, entry.State));
+            Assert.Equal(selected.Key, Assert.Single(saved.Applied));
+            Assert.Contains(job.Applications(), entry => entry.Key == unreviewed && entry.State == AgentApplicationState.Pending);
             Assert.Empty(AgentSaveReconciliation.Revert(snapshot, job, keys, "desktop").Reverted);
+            var reloaded = await TestFiles.AnalyzeAsync(project.Root);
+            var preview = new AgentJob(registry, manifest.JobId).PreviewSubmitted(reloaded, default);
+            Assert.Empty(preview.Errors);
+            Assert.Equal(unreviewed, Assert.Single(preview.Changes).Key);
+
+            unit.TranslationText = "人工校订 [name]!";
+            unit.IsDirty = true;
+            var manual = await writer.ExecuteAsync(new(snapshot, false, false) { TrackAgentTranslations = true },
+                new Progress<Core.Services.ToolOperationProgress>(), default);
+            Assert.True(manual.IsSuccess);
+            var checkedSave = AgentSaveReconciliation.Reconcile(snapshot, job, keys,
+                AgentSaveReconciliation.FromSummary(manual.Value!.Files, snapshot), false, "desktop");
+            Assert.Equal(selected.Key, Assert.Single(checkedSave.Invalidated));
+            Assert.Contains("人工校订 [name]!", await File.ReadAllTextAsync(project.TlPath));
         }
         finally { trial.Delete(true); }
     }

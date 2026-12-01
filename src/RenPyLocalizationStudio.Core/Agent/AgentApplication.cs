@@ -17,11 +17,87 @@ public sealed record AgentApplicationEntry(
     string Key, string Original, string Baseline, string Translation, string Source, long Revision,
     AgentApplicationState State, long StateRevision, int Attempts, string? Operation, string? Detail, string Updated);
 
+internal sealed record AgentApplicationUpdate(AgentApplicationEntry Entry, AgentApplicationState State, string Action, string? Detail);
+
 internal sealed class AgentApplications
 {
     private readonly SqliteConnection _connection;
 
     public AgentApplications(SqliteConnection connection) => _connection = connection;
+
+    public int RegisterPending(Guid job, string language, IReadOnlyList<(AgentApplyCondition Condition, string Translation)> pending)
+    {
+        if (pending.Count == 0) return 0;
+        using var command = _connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO application(entry,job,language,original,baseline,original_hash,translation,source,revision,state)
+            SELECT item.value->>'key',$job,$language,item.value->>'original',item.value->>'baseline',item.value->>'hash',
+                item.value->>'translation','submitted',item.value->>'revision',$pending
+            FROM json_each($items) AS item
+            WHERE EXISTS (SELECT 1 FROM current c WHERE c.entry=item.value->>'key' AND c.revision=item.value->>'revision')
+            ON CONFLICT(entry) DO UPDATE SET original=excluded.original, baseline=excluded.baseline, original_hash=excluded.original_hash,
+                translation=excluded.translation, source=excluded.source, revision=excluded.revision, state=excluded.state,
+                detail=NULL, operation=NULL, updated=CURRENT_TIMESTAMP, state_revision=application.state_revision+1
+            WHERE application.revision<>excluded.revision OR application.state=$rolledBack
+            """;
+        command.Parameters.AddWithValue("$job", job.ToString("N"));
+        command.Parameters.AddWithValue("$language", language);
+        command.Parameters.AddWithValue("$pending", (int)AgentApplicationState.Pending);
+        command.Parameters.AddWithValue("$rolledBack", (int)AgentApplicationState.RolledBack);
+        command.Parameters.AddWithValue("$items", JsonSerializer.Serialize(pending.Select(item => new
+        {
+            key = item.Condition.Key,
+            original = item.Condition.Original,
+            baseline = item.Condition.Baseline,
+            hash = item.Condition.OriginalHash,
+            revision = item.Condition.Revision,
+            translation = item.Translation
+        })));
+        return command.ExecuteNonQuery();
+    }
+
+    public void Update(IReadOnlyList<AgentApplicationUpdate> outcomes, string source, string? operation)
+    {
+        if (outcomes.Count == 0) return;
+        using var transaction = _connection.BeginTransaction();
+        using var update = _connection.CreateCommand();
+        update.Transaction = transaction;
+        // 状态回写只针对本次已处理的修订，避免覆盖运行期间到达的新修订。
+        update.CommandText = """
+            UPDATE application SET state=$state, state_revision=state_revision+1, source=$source, detail=$detail,
+                operation=COALESCE($operation,operation), updated=CURRENT_TIMESTAMP
+            WHERE entry=$key AND revision=$revision AND state_revision=$version
+            """;
+        var key = update.Parameters.Add("$key", SqliteType.Text);
+        var revision = update.Parameters.Add("$revision", SqliteType.Integer);
+        var version = update.Parameters.Add("$version", SqliteType.Integer);
+        var state = update.Parameters.Add("$state", SqliteType.Integer);
+        var detail = update.Parameters.Add("$detail", SqliteType.Text);
+        update.Parameters.AddWithValue("$source", source);
+        update.Parameters.AddWithValue("$operation", (object?)operation ?? DBNull.Value);
+        update.Prepare();
+        using var audit = _connection.CreateCommand();
+        audit.Transaction = transaction;
+        audit.CommandText = "INSERT INTO application_audit(entry,action,detail) VALUES($key,$action,$detail)";
+        var auditKey = audit.Parameters.Add("$key", SqliteType.Text);
+        var action = audit.Parameters.Add("$action", SqliteType.Text);
+        var auditDetail = audit.Parameters.Add("$detail", SqliteType.Text);
+        audit.Prepare();
+        foreach (var outcome in outcomes)
+        {
+            key.Value = outcome.Entry.Key;
+            revision.Value = outcome.Entry.Revision;
+            version.Value = outcome.Entry.StateRevision;
+            state.Value = (int)outcome.State;
+            detail.Value = (object?)outcome.Detail ?? DBNull.Value;
+            if (update.ExecuteNonQuery() != 1) continue;
+            auditKey.Value = outcome.Entry.Key;
+            action.Value = outcome.Action;
+            auditDetail.Value = outcome.Detail ?? source;
+            audit.ExecuteNonQuery();
+        }
+        transaction.Commit();
+    }
 
     public static void Create(SqliteConnection db)
     {
@@ -162,15 +238,20 @@ internal sealed class AgentApplications
         }
     }
 
-    public IReadOnlyList<AgentApplicationEntry> List(AgentApplicationState? state = null, IReadOnlyCollection<string>? keys = null)
+    public IReadOnlyList<AgentApplicationEntry> List(AgentApplicationState? state = null, IReadOnlyCollection<string>? keys = null,
+        AgentApplicationState? alternateState = null)
     {
         using var command = _connection.CreateCommand();
         command.CommandText = """
             SELECT entry,original,baseline,translation,source,revision,state,state_revision,attempts,operation,detail,updated
             FROM application WHERE 1=1
-            """ + (state is null ? "" : " AND state=$state")
+            """ + (state is null ? "" : " AND state IN ($state,$alternate)")
             + (keys is null ? "" : " AND entry IN (SELECT value FROM json_each($keys))") + " ORDER BY updated, entry";
-        if (state is not null) command.Parameters.AddWithValue("$state", (int)state.Value);
+        if (state is not null)
+        {
+            command.Parameters.AddWithValue("$state", (int)state.Value);
+            command.Parameters.AddWithValue("$alternate", (int)(alternateState ?? state.Value));
+        }
         if (keys is not null) command.Parameters.AddWithValue("$keys", System.Text.Json.JsonSerializer.Serialize(keys));
         using var reader = command.ExecuteReader();
         var result = new List<AgentApplicationEntry>();

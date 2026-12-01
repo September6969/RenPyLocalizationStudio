@@ -79,14 +79,21 @@ internal sealed class AgentLedger : IDisposable
     public IReadOnlyList<AgentRevision> Current(bool history = false, IReadOnlyCollection<string>? keys = null)
     {
         using var command = _connection.CreateCommand();
-        command.CommandText = """
-            SELECT r.id,r.entry,r.batch,r.translation,r.reason,
-                COALESCE(c.state, CASE WHEN EXISTS(
-                    SELECT 1 FROM audit a WHERE a.revision=r.id AND a.action='conflict'
-                ) THEN 'conflict' ELSE 'superseded' END)
-            FROM revision r LEFT JOIN current c ON c.revision=r.id WHERE 1=1
-            """ + (history ? "" : " AND c.revision IS NOT NULL")
-            + (keys is null ? "" : " AND r.entry IN (SELECT value FROM json_each($keys))") + " ORDER BY r.id";
+        command.CommandText = (history
+            ? """
+                SELECT r.id,r.entry,r.batch,r.translation,r.reason,
+                    COALESCE(c.state, CASE WHEN EXISTS(
+                        SELECT 1 FROM audit a WHERE a.revision=r.id AND a.action='conflict'
+                    ) THEN 'conflict' ELSE 'superseded' END)
+                FROM revision r LEFT JOIN current c ON c.entry=r.entry AND c.revision=r.id
+                """
+            : """
+                SELECT r.id,c.entry,r.batch,r.translation,r.reason,c.state
+                FROM current c JOIN revision r ON r.id=c.revision
+                """)
+            + (keys is null ? "" : history ? " WHERE r.entry IN (SELECT value FROM json_each($keys))"
+                : " WHERE c.entry IN (SELECT value FROM json_each($keys))")
+            + " ORDER BY r.id";
         if (keys is not null) command.Parameters.AddWithValue("$keys", JsonSerializer.Serialize(keys));
         var rows = new List<AgentRevision>();
         using var reader = command.ExecuteReader();

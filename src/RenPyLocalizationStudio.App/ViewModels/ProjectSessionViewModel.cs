@@ -45,6 +45,7 @@ public sealed partial class ProjectSessionViewModel : ObservableObject
         Snapshot = snapshot;
     }
     private ProjectSnapshot? _snapshot;
+    private IDisposable? _translationEditLease;
     private long _languageRequestVersion;
     private long _scopeVersion;
     private long _autoSaveRevision;
@@ -170,7 +171,7 @@ public sealed partial class ProjectSessionViewModel : ObservableObject
             OnPropertyChanged(nameof(ExternalChangeNotice));
             OnPropertyChanged(nameof(HasExternalChange));
             SnapshotChanged?.Invoke(this, value);
-            OnPropertyChanged(nameof(HasUnsavedChanges));
+            NotifyTranslationDirtiness();
             NotifyCommandStates();
         }
     }
@@ -186,6 +187,47 @@ public sealed partial class ProjectSessionViewModel : ObservableObject
         set { if (SetProperty(ref _lightAppearance, value)) _theme.SetLight(value); }
     }
     public bool HasUnsavedChanges => Snapshot?.TranslationUnits.Any(unit => unit.IsDirty) == true;
+
+    internal bool TryBeginTranslationEdit(bool mergingExternalChanges = false)
+    {
+        if (Snapshot is not { } snapshot || Tasks.IsBusy) return false;
+        if (_translationEditLease is not null) return true;
+        try
+        {
+            _translationEditLease = ProjectWriteCoordination.TryMarkEditing(new(snapshot.ProjectRoot));
+            if (_translationEditLease is null)
+            {
+                Tasks.StatusMessage = "另一个进程正在写入，请在写入结束后重试。";
+                return false;
+            }
+
+            if (mergingExternalChanges) return true;
+            CheckExternalChange();
+            if (!HasExternalChange) return true;
+
+            EndTranslationEdit();
+            Tasks.StatusMessage = ExternalChangeNotice;
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            EndTranslationEdit();
+            Tasks.StatusMessage = $"无法开启编辑：{ex.Message}";
+            return false;
+        }
+    }
+
+    internal void EndTranslationEdit()
+    {
+        _translationEditLease?.Dispose();
+        _translationEditLease = null;
+    }
+
+    internal void NotifyTranslationDirtiness()
+    {
+        if (!HasUnsavedChanges) EndTranslationEdit();
+        OnPropertyChanged(nameof(HasUnsavedChanges));
+    }
 
     public string SdkPath
     {
@@ -316,7 +358,7 @@ public sealed partial class ProjectSessionViewModel : ObservableObject
     /// <summary>译文发生变化时启动可取消的防抖自动保存。</summary>
     public void ScheduleAutoSave()
     {
-        OnPropertyChanged(nameof(HasUnsavedChanges));
+        NotifyTranslationDirtiness();
         if (!AutoSaveEnabled || Snapshot is null || _taskCoordinator is null) return;
         var revision = Interlocked.Increment(ref _autoSaveRevision);
         _taskCoordinator.StartLatestAfterDelay(
@@ -403,7 +445,7 @@ public sealed partial class ProjectSessionViewModel : ObservableObject
     {
         var agentTargets = AgentTargets(snapshot);
         var result = await _writer.ExecuteAsync(
-            new ProjectSaveRequest(snapshot, refreshAnnotations, allowWarnings, forceOverwrite),
+            new ProjectSaveRequest(snapshot, refreshAnnotations, allowWarnings, forceOverwrite) { TrackAgentTranslations = agentTargets is not null },
             Tasks.CreateProgress(),
             cancellationToken);
         ReconcileAgentSave(snapshot, agentTargets, result);
@@ -413,7 +455,7 @@ public sealed partial class ProjectSessionViewModel : ObservableObject
             // 部分文件已提交时，也要让筛选与脏状态反映实际落盘结果。
             if (result.Value?.Files.Any(file => file.Status == SaveFileStatus.Saved) == true)
             {
-                OnPropertyChanged(nameof(HasUnsavedChanges));
+                NotifyTranslationDirtiness();
                 SaveCompleted?.Invoke(this, EventArgs.Empty);
             }
             if (result.Status != OperationStatus.Cancelled && showDiagnostics)
@@ -440,7 +482,7 @@ public sealed partial class ProjectSessionViewModel : ObservableObject
         Tasks.StatusMessage = reloadAfterSave
             ? $"已{(forceOverwrite ? "强制覆盖" : "安全")}保存 {result.Value?.SavedFiles ?? 0} 个文件；正在重新加载。"
             : $"自动保存完成：{result.Value?.SavedFiles ?? 0} 个文件。";
-        OnPropertyChanged(nameof(HasUnsavedChanges));
+        NotifyTranslationDirtiness();
         SaveCompleted?.Invoke(this, EventArgs.Empty);
         if (reloadAfterSave)
         {
@@ -649,14 +691,13 @@ public sealed partial class ProjectSessionViewModel
     }
 
     /// <summary>
-    /// 保存前收集本快照中属于 Agent 任务条目的条目：待审核/已接受/已拒绝的悬挂条目，以及本次有未保存编辑的条目。
-    /// 保存会重写所有脏文件，因此脏文件中的待审核条目也必须一起对账。
+    /// 收集已接受的修订和本次人工修改的条目；只有可核对的写盘证据才能推动状态。
     /// </summary>
     private AgentSaveTargets? AgentTargets(ProjectSnapshot snapshot)
     {
         if (_activeAgentJob is not { } job) return null;
         if (job.Manifest.ProjectId != AgentPackage.ProjectId(snapshot) || job.Manifest.Language != snapshot.Language) return null;
-        var suspended = job.Applications().Where(entry => entry.State is AgentApplicationState.Pending or AgentApplicationState.Accepted or AgentApplicationState.Rejected)
+        var suspended = job.Applications().Where(entry => entry.State is AgentApplicationState.Accepted or AgentApplicationState.Partial)
             .Select(entry => entry.Key).ToHashSet(StringComparer.Ordinal);
         var keys = new List<string>();
         foreach (var row in TranslationReadSnapshot.Capture(snapshot))
@@ -665,7 +706,6 @@ public sealed partial class ProjectSessionViewModel
             var dirty = row.Unit is { IsDirty: true } || row.Shared?.Definitions.Any(definition => definition.IsDirty) == true;
             if (dirty || suspended.Contains(key)) keys.Add(key);
         }
-        // 拒绝的条目在内存中没有译文变化，保存不应被它们触发对账之外的副作用。
         return keys.Count == 0 ? null : new AgentSaveTargets(job, keys.Distinct(StringComparer.Ordinal).ToArray());
     }
 
@@ -677,7 +717,7 @@ public sealed partial class ProjectSessionViewModel
         if (targets is null || targets.Keys.Count == 0) return;
         try
         {
-            var files = AgentSaveReconciliation.FromSummary(result.Value?.Files ?? [], targets.Keys, snapshot);
+            var files = AgentSaveReconciliation.FromSummary(result.Value?.Files ?? [], snapshot);
             var outcome = AgentSaveReconciliation.Reconcile(snapshot, targets.Job, targets.Keys, files, result.Status == OperationStatus.Cancelled, "desktop");
             // 只有实际落盘的文件才算已应用；部分写入、未触达与失败的条目分别计数，避免把“接受/尝试”当成“已应用”。
             if (outcome.Status is not ("noop" or "applied"))
