@@ -49,24 +49,51 @@ def decompress_index(stream):
     return b"".join(chunks)
 
 
-def read_index(archive_path):
-    archive_size = os.path.getsize(archive_path)
-    with open(archive_path, "rb") as stream:
-        header = stream.readline(4096)
-        if len(header) >= 4096 or not header.endswith(b"\n"):
-            raise ValueError("invalid RPA header")
-        fields = header.split()
-        if not fields or fields[0] not in {b"RPA-2.0", b"RPA-3.0", b"RPA-3.2"} or len(fields) < 2:
-            raise ValueError("unsupported or malformed RPA header")
-        index_offset = int(fields[1], 16)
-        if index_offset < len(header) or index_offset >= archive_size:
-            raise ValueError("archive index offset is outside the file")
-        key_fields = fields[2:] if fields[0] == b"RPA-3.0" else fields[3:] if fields[0] == b"RPA-3.2" else []
-        key = 0
-        for value in key_fields:
-            key ^= int(value, 16)
-        stream.seek(index_offset)
-        raw_index = RestrictedUnpickler(io.BytesIO(decompress_index(stream)), encoding="latin1").load()
+def open_archive(path):
+    if os.name != "nt":
+        return open(path, "rb")
+
+    import _winapi
+    import msvcrt
+
+    # 只允许其他进程读取，防止已校验的归档在解包期间被修改或替换。
+    file_share_read = 1
+    handle = _winapi.CreateFile(os.fspath(path), _winapi.GENERIC_READ, file_share_read, 0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+    return os.fdopen(descriptor, "rb")
+
+
+def archive_stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def check_archive(source, path, expected_stamp):
+    if archive_stamp(os.fstat(source.fileno())) != expected_stamp or archive_stamp(os.stat(path)) != expected_stamp:
+        raise ValueError("archive changed during processing")
+
+
+def read_index(stream):
+    archive_size = os.fstat(stream.fileno()).st_size
+    stream.seek(0)
+    header = stream.readline(4096)
+    if len(header) >= 4096 or not header.endswith(b"\n"):
+        raise ValueError("invalid RPA header")
+    fields = header.split()
+    if not fields or fields[0] not in {b"RPA-2.0", b"RPA-3.0", b"RPA-3.2"} or len(fields) < 2:
+        raise ValueError("unsupported or malformed RPA header")
+    index_offset = int(fields[1], 16)
+    if index_offset < len(header) or index_offset >= archive_size:
+        raise ValueError("archive index offset is outside the file")
+    key_fields = fields[2:] if fields[0] == b"RPA-3.0" else fields[3:] if fields[0] == b"RPA-3.2" else []
+    key = 0
+    for value in key_fields:
+        key ^= int(value, 16)
+    stream.seek(index_offset)
+    raw_index = RestrictedUnpickler(io.BytesIO(decompress_index(stream)), encoding="latin1").load()
 
     if not isinstance(raw_index, dict) or len(raw_index) > MAX_ENTRIES:
         raise ValueError("archive index has invalid type or too many entries")
@@ -126,14 +153,14 @@ def validate_parent(output_path, target):
         raise ValueError("archive parent changed to an unsafe link target")
 
 
-def copy_entry(archive_path, output_path, target, segments):
+def copy_entry(source, output_path, target, segments, check_source):
     parent = pathlib.Path(target).parent
     validate_parent(output_path, target)
     parent.mkdir(parents=True, exist_ok=True)
     validate_parent(output_path, target)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{pathlib.Path(target).name}.", suffix=".tmp", dir=parent)
     try:
-        with os.fdopen(descriptor, "wb") as output, open(archive_path, "rb") as source:
+        with os.fdopen(descriptor, "wb") as output:
             for offset, stored_length, prefix in segments:
                 output.write(prefix)
                 source.seek(offset)
@@ -148,6 +175,7 @@ def copy_entry(archive_path, output_path, target, segments):
             os.fsync(output.fileno())
         if os.path.exists(target):
             return False
+        check_source()
         validate_parent(output_path, target)
         os.link(temporary, target)  # 同卷硬链接提供 create-new 语义，避免覆盖竞态。
         return True
@@ -156,11 +184,11 @@ def copy_entry(archive_path, output_path, target, segments):
             os.unlink(temporary)
 
 
-def sha256_file(path):
+def sha256_archive(source):
     digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        while chunk := stream.read(COPY_BUFFER_BYTES):
-            digest.update(chunk)
+    source.seek(0)
+    while chunk := source.read(COPY_BUFFER_BYTES):
+        digest.update(chunk)
     return digest.hexdigest().upper()
 
 
@@ -175,20 +203,30 @@ def main():
     if len(arguments) != 2:
         raise SystemExit("usage: safe_rpa_extract.py [--plan | --expected-sha256 HASH] <archive> <output>")
     archive_path, output_path = map(os.path.abspath, arguments)
-    initial_hash = sha256_file(archive_path)
-    if expected_hash is not None and initial_hash != expected_hash:
+    with open_archive(archive_path) as source:
+        process_archive(source, archive_path, output_path, plan_only, expected_hash)
+
+
+def process_archive(source, archive_path, output_path, plan_only, expected_hash):
+    stamp = archive_stamp(os.fstat(source.fileno())) if os.name != "nt" else None
+
+    def check_source():
+        if stamp is not None:
+            check_archive(source, archive_path, stamp)
+
+    archive_hash = sha256_archive(source)
+    check_source()
+    if expected_hash is not None and archive_hash != expected_hash:
         raise ValueError("archive changed after plan confirmation")
     planned, targets = [], set()
-    for name, segments, length in read_index(archive_path):
+    for name, segments, length in read_index(source):
         target = safe_target(output_path, name)
         target_key = os.path.normcase(target)
         if target_key in targets:
             raise ValueError("duplicate archive target rejected: " + name)
         targets.add(target_key)
         planned.append((name, target, segments, length))
-    archive_hash = sha256_file(archive_path)
-    if archive_hash != initial_hash:
-        raise ValueError("archive changed while its index was being read")
+    check_source()
     if plan_only:
         print("ARCHIVE\t" + archive_hash)
         digest = hashlib.sha256(("ARCHIVE\t" + archive_hash + "\n").encode("utf-8"))
@@ -199,11 +237,10 @@ def main():
         print(f"SUMMARY\t{len(planned)}\t{digest.hexdigest().upper()}")
         return
     for name, target, segments, _length in planned:
-        if expected_hash is not None and sha256_file(archive_path) != expected_hash:
-            raise ValueError("archive changed during extraction")
+        check_source()
         if os.path.exists(target):
             print("SKIP existing: " + target)
-        elif copy_entry(archive_path, output_path, target, segments):
+        elif copy_entry(source, output_path, target, segments, check_source):
             print("OK " + target)
 
 

@@ -1,10 +1,13 @@
+import contextlib
 import importlib.util
+import io
 import os
 import pathlib
 import pickle
 import tempfile
 import unittest
 import zlib
+from unittest.mock import patch
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -25,11 +28,17 @@ class SafeRpaExtractTests(unittest.TestCase):
             index = {"dir/a.txt": [(len(header), len(data))]}
             archive.write_bytes(header + data + zlib.compress(pickle.dumps(index, protocol=2)))
 
-            entries = SAFE_RPA.read_index(archive)
-            name, segments, _length = entries[0]
-            target = SAFE_RPA.safe_target(root / "output", name)
-            self.assertTrue(SAFE_RPA.copy_entry(archive, root / "output", target, segments))
-            self.assertEqual(data, pathlib.Path(target).read_bytes())
+            with SAFE_RPA.open_archive(archive) as source:
+                expected_hash = SAFE_RPA.sha256_archive(source)
+                with self.assertRaisesRegex(ValueError, "changed after plan confirmation"):
+                    SAFE_RPA.process_archive(source, archive, root / "output", False, "0" * 64)
+                target = root / "output" / "dir/a.txt"
+                self.assertFalse(target.exists())
+                with patch.object(SAFE_RPA, "sha256_archive", wraps=SAFE_RPA.sha256_archive) as hash_archive:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        SAFE_RPA.process_archive(source, archive, root / "output", False, expected_hash)
+                    hash_archive.assert_called_once_with(source)
+            self.assertEqual(data, target.read_bytes())
 
     def test_extracts_multisegment_entry_in_order(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -42,10 +51,21 @@ class SafeRpaExtractTests(unittest.TestCase):
             index = {"a.txt": [(len(header), len(first)), (len(header) + len(first), len(second), b"!")]}
             archive.write_bytes(header + first + second + zlib.compress(pickle.dumps(index, protocol=2)))
 
-            name, segments, _length = SAFE_RPA.read_index(archive)[0]
-            target = SAFE_RPA.safe_target(root / "output", name)
-            self.assertTrue(SAFE_RPA.copy_entry(archive, root / "output", target, segments))
-            self.assertEqual(b"hello !worl", pathlib.Path(target).read_bytes())
+            with SAFE_RPA.open_archive(archive) as source, contextlib.redirect_stdout(io.StringIO()):
+                SAFE_RPA.process_archive(source, archive, root / "output", False, None)
+            self.assertEqual(b"hello !worl", (root / "output" / "a.txt").read_bytes())
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows 文件共享模式")
+    def test_open_archive_blocks_writes_and_deletion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = pathlib.Path(temporary) / "locked.rpa"
+            archive.write_bytes(b"archive")
+            with SAFE_RPA.open_archive(archive):
+                self.assertEqual(b"archive", archive.read_bytes())
+                with self.assertRaises(PermissionError):
+                    archive.open("r+b").close()
+                with self.assertRaises(PermissionError):
+                    archive.unlink()
 
     def test_rejects_pickle_global_without_executing_it(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -69,8 +89,8 @@ class SafeRpaExtractTests(unittest.TestCase):
                 header_size = len(b"RPA-2.0 00000000\n")
                 header = b"RPA-2.0 %08x\n" % (header_size + 2)
                 archive.write_bytes(header + b"xx" + zlib.compress(pickle.dumps({"a": [(len(header), 2)]}, protocol=2)))
-                with self.assertRaises(ValueError):
-                    SAFE_RPA.read_index(archive)
+                with archive.open("rb") as source, self.assertRaises(ValueError):
+                    SAFE_RPA.read_index(source)
         finally:
             SAFE_RPA.MAX_ENTRY_BYTES = old_limit
 
@@ -94,7 +114,8 @@ class SafeRpaExtractTests(unittest.TestCase):
             index = {"dir/a.txt": [(len(header) ^ key, len(data) ^ key)]}
             archive.write_bytes(header + data + zlib.compress(pickle.dumps(index, protocol=2)))
 
-            name, segments, length = SAFE_RPA.read_index(archive)[0]
+            with archive.open("rb") as source:
+                name, segments, length = SAFE_RPA.read_index(source)[0]
 
             self.assertEqual("dir/a.txt", name)
             self.assertEqual(len(data), length)
