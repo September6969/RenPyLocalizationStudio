@@ -81,7 +81,7 @@ public sealed class ServiceContractTests
             new AtomicWriteRequest(target, Encoding.UTF8.GetBytes("new"), original.Sha256),
             new Progress<ToolOperationProgress>(), CancellationToken.None);
 
-        Assert.True(result.IsSuccess);
+        Assert.True(result.IsSuccess, string.Join(" | ", result.Diagnostics.Select(diagnostic => diagnostic.Code + ": " + diagnostic.Message)));
         Assert.Equal("new", await File.ReadAllTextAsync(target.FullPath));
         Assert.Equal("old", await File.ReadAllTextAsync(target.FullPath + ".rls.bak"));
     }
@@ -151,9 +151,12 @@ public sealed class ServiceContractTests
             new ReplacementRule(Guid.NewGuid(), "A", "B", true, 0)
         ]);
 
-        Assert.Contains("_rls_previous_replace_text = config.replace_text", code);
+        Assert.Contains("_rls_previous_replace_text", code);
         Assert.Contains("s = previous(s)", code);
         Assert.EndsWith("config.replace_text = rls_replace_text", code);
+        // 重载时若 config.replace_text 已是本模块钩子，沿用其记录的原函数，不会链式自引用递归。
+        Assert.Contains("getattr(config.replace_text, '__name__', '') == 'rls_replace_text'", code);
+        Assert.Contains("rls_replace_text._rls_original = _rls_previous_replace_text", code);
     }
 
     [Fact]

@@ -10,7 +10,10 @@ public sealed record ProjectSaveRequest(
     ProjectSnapshot Snapshot,
     bool RefreshAnnotations,
     bool AllowWarnings,
-    bool ForceOverwrite = false);
+    bool ForceOverwrite = false)
+{
+    public bool TrackAgentTranslations { get; init; }
+}
 public enum SaveFileStatus
 {
     Saved,
@@ -23,7 +26,10 @@ public sealed record SaveFileCommit(
     SaveFileStatus Status,
     string? Sha256,
     bool BackupCreated,
-    IReadOnlyList<Diagnostic> Diagnostics);
+    IReadOnlyList<Diagnostic> Diagnostics)
+{
+    internal IReadOnlyDictionary<TranslationUnit, string>? SavedTranslations { get; init; }
+}
 
 public sealed record SaveSummary(IReadOnlyList<SaveFileCommit> Files)
 {
@@ -41,6 +47,9 @@ public sealed class ProjectWriter : IProjectSaveService
     private readonly TlParser _tlParser = new();
     private readonly TranslationValidator _validator = new();
     private readonly IFileSystemService _fileSystem;
+    internal Action<AtomicWriteRequest>? BeforeCommit { get; init; }
+    /// <summary>替换成功后立即回调；用于在崩溃窗口内尽可能缩小“已写盘但日志未标记”的区间。</summary>
+    internal Action<AtomicWriteRequest>? AfterCommit { get; init; }
 
     public ProjectWriter(IFileSystemService fileSystem) => _fileSystem = fileSystem;
 
@@ -139,14 +148,29 @@ public sealed class ProjectWriter : IProjectSaveService
             }
 
             var validationFile = CloneWithText(document.File, editedText);
-            _tlParser.Parse(validationFile, document.RelativePath, snapshot.Language);
-            var write = await _fileSystem.AtomicWriteAsync(
-                new AtomicWriteRequest(
-                    targetResult.Value,
-                    document.File.Encode(editedText),
-                    request.ForceOverwrite ? null : expectedSha256),
-                progress,
-                cancellationToken).ConfigureAwait(false);
+            var validated = _tlParser.Parse(validationFile, document.RelativePath, snapshot.Language);
+            var savedTranslations = request.TrackAgentTranslations
+                ? MatchUnits(document, validated).Where(pair => pair.Target is not null && !pair.Target.IsRawMode)
+                    .ToDictionary(pair => pair.Original, pair => pair.Target!.TranslationText)
+                : null;
+            var writeRequest = new AtomicWriteRequest(targetResult.Value, document.File.Encode(editedText),
+                request.ForceOverwrite ? null : expectedSha256);
+            var tracked = TrackCommit(writeRequest);
+            try { BeforeCommit?.Invoke(writeRequest); }
+            catch (OperationCanceledException)
+            {
+                diagnostics.Add(new Diagnostic(DiagnosticSeverity.Info, "SAVE_CANCELLED", "保存已取消；已提交文件仍然有效。"));
+                return new OperationResult<SaveSummary>(OperationStatus.Cancelled, new SaveSummary(commits), diagnostics);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                var diagnostic = new Diagnostic(DiagnosticSeverity.Error, "SAVE_COMMIT_REJECTED", ex.Message,
+                    document.RelativePath, Category: DiagnosticCategory.FileSystem);
+                diagnostics.Add(diagnostic);
+                commits.Add(new SaveFileCommit(document.RelativePath, SaveFileStatus.Failed, null, false, [diagnostic]));
+                return new OperationResult<SaveSummary>(OperationStatus.Failed, new SaveSummary(commits), diagnostics);
+            }
+            var write = await _fileSystem.AtomicWriteAsync(writeRequest, progress, cancellationToken).ConfigureAwait(false);
             if (!write.IsSuccess)
             {
                 var fileDiagnostics = write.Diagnostics.Select(diagnostic => diagnostic.Code == "EXTERNAL_MODIFICATION"
@@ -165,6 +189,8 @@ public sealed class ProjectWriter : IProjectSaveService
                 }
                 continue;
             }
+            // 已落盘：先标记提交态（Agent 日志）并写回真实写后哈希，再刷新内存基线，避免二者之间崩溃导致状态分叉。
+            AfterCommit?.Invoke(tracked with { WrittenSha256 = write.Value!.Sha256 });
             document.BaselineText = editedText;
             document.BaselineSha256 = write.Value!.Sha256;
             foreach (var (unit, savedState) in savedStates)
@@ -177,7 +203,10 @@ public sealed class ProjectWriter : IProjectSaveService
                     unit.IsDirty = false;
                 }
             }
-            commits.Add(new SaveFileCommit(document.RelativePath, SaveFileStatus.Saved, write.Value.Sha256, write.Value.BackupCreated, []));
+            commits.Add(new SaveFileCommit(document.RelativePath, SaveFileStatus.Saved, write.Value.Sha256, write.Value.BackupCreated, [])
+            {
+                SavedTranslations = savedTranslations
+            });
         }
 
         var status = diagnostics.Any(x => x.Severity == DiagnosticSeverity.Error)
@@ -238,26 +267,9 @@ public sealed class ProjectWriter : IProjectSaveService
     private static string ApplyTranslations(string text, TlDocument original, TlDocument reparsed, string newLine)
     {
         var edits = new List<TextEdit>();
-        foreach (var dirty in original.Units.Where(unit => unit.IsDirty))
+        foreach (var (dirty, target) in MatchUnits(original, reparsed))
         {
-            TranslationUnit? target;
-            if (dirty.Kind == TranslationUnitKind.Dialogue)
-            {
-                var occurrence = original.Units
-                    .Where(unit => unit.Kind == TranslationUnitKind.Dialogue && unit.Identifier == dirty.Identifier)
-                    .TakeWhile(unit => unit != dirty)
-                    .Count();
-                target = reparsed.Units
-                    .Where(unit => unit.Kind == TranslationUnitKind.Dialogue && unit.Identifier == dirty.Identifier)
-                    .Skip(occurrence)
-                    .FirstOrDefault();
-            }
-            else
-            {
-                var occurrence = original.Units.Where(unit => unit.Kind == TranslationUnitKind.String && unit.OldText == dirty.OldText).TakeWhile(unit => unit != dirty).Count();
-                target = reparsed.Units.Where(unit => unit.Kind == TranslationUnitKind.String && unit.OldText == dirty.OldText).Skip(occurrence).FirstOrDefault();
-            }
-
+            if (!dirty.IsDirty) continue;
             if (target is null)
             {
                 throw new InvalidDataException($"保存时无法重新定位翻译条目：{dirty.Identifier ?? dirty.OldText}");
@@ -285,6 +297,22 @@ public sealed class ProjectWriter : IProjectSaveService
         }
 
         return ApplyEdits(text, edits);
+    }
+
+    // 按同一标识的出现顺序匹配，保留重复定义语义，并且每个文件只遍历一次。
+    private static IEnumerable<(TranslationUnit Original, TranslationUnit? Target)> MatchUnits(TlDocument original, TlDocument reparsed)
+    {
+        static (TranslationUnitKind Kind, string? Name) Identity(TranslationUnit unit) =>
+            (unit.Kind, unit.Kind == TranslationUnitKind.Dialogue ? unit.Identifier : unit.OldText);
+        var targets = reparsed.Units.GroupBy(Identity).ToDictionary(group => group.Key, group => group.ToArray());
+        var used = new Dictionary<(TranslationUnitKind, string?), int>();
+        foreach (var unit in original.Units)
+        {
+            var key = Identity(unit);
+            var index = used.GetValueOrDefault(key);
+            used[key] = index + 1;
+            yield return (unit, targets.TryGetValue(key, out var matches) && index < matches.Length ? matches[index] : null);
+        }
     }
 
     private static string ApplyAnnotations(string text, TlDocument document, ProjectSnapshot snapshot, string newLine)
@@ -411,6 +439,12 @@ public sealed class ProjectWriter : IProjectSaveService
 
         return builder.ToString();
     }
+
+    /// <summary>
+    /// 供提交前/后回调使用的写入对象：无论是否强制覆盖，都保留磁盘基线（强制覆盖只作用于实际写入请求），
+    /// 以便回调能登记真实的写前基线并在写盘后记录真实写后哈希。
+    /// </summary>
+    private static AtomicWriteRequest TrackCommit(AtomicWriteRequest writeRequest) => writeRequest with { ExpectedSha256 = null };
 
     private static Utf8TextFile CloneWithText(Utf8TextFile original, string text) => new()
     {

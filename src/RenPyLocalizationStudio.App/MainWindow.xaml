@@ -87,6 +87,7 @@
                             <Button Grid.Column="2" Content="应用" Command="{Binding ApplyAccentCommand}" CommandParameter="{Binding AccentColor}" Style="{StaticResource GhostButtonStyle}" Padding="8,4"/>
                         </Grid>
                         <Border Height="1" Background="{DynamicResource BorderSubtleBrush}" Margin="0,0,0,12"/>
+                        <CheckBox Content="浅色外观" IsChecked="{Binding Session.LightAppearance, Mode=TwoWay}" Margin="0,0,0,10"/>
                         <TextBlock Text="编辑" Style="{StaticResource CaptionTextStyle}" Margin="0,0,0,8"/>
                         <CheckBox Content="编辑后自动保存" IsChecked="{Binding Session.AutoSaveEnabled, Mode=TwoWay}" ToolTip="译文停止输入约 0.9 秒后自动写入，结构警告仍需确认。"/>
                     </StackPanel></Border>

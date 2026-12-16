@@ -4,9 +4,17 @@ namespace RenPyLocalizationStudio.Core.Services;
 
 public enum ExtraTextKind { Character, ScreenText, Tooltip, Input, Notification, TranslationFunction, Define, Default, Python, Dynamic }
 public enum CandidateConfidence { High, Medium, Low }
-public sealed record ExtraTextCandidate(string Id, string Text, string RelativePath, int Line, ExtraTextKind Kind, CandidateConfidence Confidence, string Reason, bool AlreadyTranslated);
+/// <summary>
+/// 额外文本候选。EmptyNative 表示官方 TL 已有该 old 的条目但译法为空——这是首选回填位置，
+/// 不应再写入受管额外字符串，否则同一 old 会出现两处定义。
+/// </summary>
+public sealed record ExtraTextCandidate(string Id, string Text, string RelativePath, int Line, ExtraTextKind Kind, CandidateConfidence Confidence, string Reason, bool AlreadyTranslated)
+{
+    public bool EmptyNative { get; init; }
+}
 public sealed record ExtraTextScanRequest(ProjectRoot Project, string Language);
-public sealed record ExtraTextScanSummary(IReadOnlyList<ExtraTextCandidate> Candidates);
+/// <summary>额外文本扫描结果：候选与扫描级诊断（例如同一 old 跨 TL 文件共享译文）。</summary>
+public sealed record ExtraTextScanSummary(IReadOnlyList<ExtraTextCandidate> Candidates, IReadOnlyList<Diagnostic> Diagnostics);
 public interface IExtraTextScanService : IAsyncOperationService<ExtraTextScanRequest, ExtraTextScanSummary>;
 
 public sealed partial class ExtraTextScanService : IExtraTextScanService
@@ -23,6 +31,9 @@ public sealed partial class ExtraTextScanService : IExtraTextScanService
         if (!files.IsSuccess || files.Value is null) return new(files.Status, null, files.Diagnostics);
         var sourceFiles = files.Value.Where(x => !IsTlPath(request.Project, x.RelativePath)).ToArray();
         var existing = new HashSet<string>(StringComparer.Ordinal);
+        var empty = new Dictionary<string, string>(StringComparer.Ordinal);
+        var sharedCounts = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var translatedCounts = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var tlParser = new TlParser();
         foreach (var tl in files.Value.Where(x => x.RelativePath.Replace('\\', '/').TrimStart('.', '/').StartsWith(tlDirectory + "/", StringComparison.OrdinalIgnoreCase)))
         {
@@ -33,11 +44,18 @@ public sealed partial class ExtraTextScanService : IExtraTextScanService
                 continue;
             }
             var parsed = tlParser.Parse(read.Value, tl.RelativePath, request.Language);
-            foreach (var unit in parsed.Units.Where(unit => unit.Kind == TranslationUnitKind.String &&
-                                                            !unit.MissingNew &&
-                                                            !string.IsNullOrWhiteSpace(unit.TranslationText) &&
-                                                            unit.OldText is not null))
-                existing.Add(unit.OldText!);
+            foreach (var unit in parsed.Units.Where(unit => unit.Kind == TranslationUnitKind.String && !unit.MissingNew && unit.OldText is not null))
+            {
+                if (!string.IsNullOrWhiteSpace(unit.TranslationText))
+                {
+                    existing.Add(unit.OldText!);
+                    if (!translatedCounts.TryGetValue(unit.OldText!, out var filesForTranslated)) translatedCounts[unit.OldText!] = filesForTranslated = new(StringComparer.OrdinalIgnoreCase);
+                    filesForTranslated.Add(TextUtilities.NormalizePath(tl.RelativePath));
+                }
+                else empty.TryAdd(unit.OldText!, tl.RelativePath);
+                if (!sharedCounts.TryGetValue(unit.OldText!, out var filesForOld)) sharedCounts[unit.OldText!] = filesForOld = new(StringComparer.OrdinalIgnoreCase);
+                filesForOld.Add(TextUtilities.NormalizePath(tl.RelativePath));
+            }
         }
 
         var candidates = new Dictionary<string, ExtraTextCandidate>(StringComparer.Ordinal);
@@ -83,8 +101,29 @@ public sealed partial class ExtraTextScanService : IExtraTextScanService
                 }
             }
         }
+        // 跨文件共享：同一 old 在多个 TL 文件定义时只保留一处有效译法，并提示复核。
+        foreach (var pair in translatedCounts.Where(pair => pair.Value.Count > 1))
+            diagnostics.Add(new Diagnostic(DiagnosticSeverity.Warning, "EXTRA_TEXT_SHARED_TRANSLATION",
+                $"“{pair.Key}”在 {pair.Value.Count} 个 TL 文件中共用同一译文（{string.Join("、", pair.Value.Order(StringComparer.Ordinal))}），修改任一处都会影响全部引用。",
+                Category: DiagnosticCategory.Translation));
+        // 官方 TL 已有空译文的原文单独列出并标为已存在：它是首选回填位置（回到翻译任务），不得写入额外字符串。
+        // 源码扫描未生成该原文候选时也要列出，EmptyNative 因此不依赖源码里是否出现可直接识别的字符串；
+        // 但源码候选中已有同一原文时由源码候选自行标记 EmptyNative，不再生成 fallback，避免同一 old 重复出现。
+        var sourceTexts = candidates.Values.Select(candidate => candidate.Text).ToHashSet(StringComparer.Ordinal);
+        var nativeOrdinal = 0;
+        foreach (var (oldText, path) in empty.Where(pair => !existing.Contains(pair.Key) && !sourceTexts.Contains(pair.Key)))
+        {
+            var id = $"native:{path.Replace('\\', '/')}:{++nativeOrdinal}:{oldText}";
+            candidates.TryAdd(id, new(id, oldText, path, 0, ExtraTextKind.TranslationFunction, CandidateConfidence.High,
+                "官方 TL 空译文，应优先回填", false));
+        }
+        var result = candidates.Values.Select(candidate => new ExtraTextCandidate(candidate.Id, candidate.Text, candidate.RelativePath,
+            candidate.Line, candidate.Kind, candidate.Confidence, candidate.Reason, candidate.AlreadyTranslated)
+        {
+            EmptyNative = !candidate.AlreadyTranslated && empty.ContainsKey(candidate.Text)
+        });
         return OperationResult<ExtraTextScanSummary>.Success(
-            new ExtraTextScanSummary(candidates.Values.OrderBy(x => x.RelativePath).ThenBy(x => x.Line).ToArray()),
+            new ExtraTextScanSummary(result.OrderBy(x => x.RelativePath).ThenBy(x => x.Line).ToArray(), diagnostics.ToArray()),
             diagnostics);
     }
 
@@ -168,7 +207,10 @@ public sealed partial class ExtraTextScanService : IExtraTextScanService
 }
 
 public sealed record ReplacementRule(Guid Id, string Source, string Replacement, bool Enabled, int Order, string? Description = null);
-public sealed record ReplacementValidationSummary(IReadOnlyList<ReplacementRule> OrderedRules, IReadOnlyList<Diagnostic> Diagnostics, IReadOnlyDictionary<Guid, int> MatchCounts);
+public sealed record ReplacementValidationSummary(IReadOnlyList<ReplacementRule> OrderedRules, IReadOnlyList<Diagnostic> Diagnostics, IReadOnlyDictionary<Guid, int> MatchCounts)
+{
+    public IReadOnlyDictionary<Guid, int> Occurrences { get; init; } = new Dictionary<Guid, int>();
+}
 public sealed record ReplacementValidationRequest(IReadOnlyList<ReplacementRule> Rules, IReadOnlyList<string> IndexedTexts);
 public interface IReplacementRuleService
 {
@@ -184,8 +226,10 @@ public sealed class ReplacementRuleService : IReplacementRuleService
     {
         var diagnostics = new List<Diagnostic>();
         var rules = request.Rules.Where(x => x.Enabled).OrderBy(x => x.Order).ToArray();
-        foreach (var rule in rules.Where(x => string.IsNullOrEmpty(x.Source))) diagnostics.Add(PatchDiagnostic("REPLACE_EMPTY_SOURCE", "替换源文本不能为空。"));
+        foreach (var rule in rules.Where(x => string.IsNullOrEmpty(x.Source))) diagnostics.Add(PatchDiagnostic("REPLACE_EMPTY_SOURCE", "替换源文本不能为空。", DiagnosticSeverity.Error));
         foreach (var group in rules.GroupBy(x => x.Source, StringComparer.Ordinal).Where(x => x.Count() > 1)) diagnostics.Add(PatchDiagnostic("REPLACE_DUPLICATE", $"源文本存在多条规则：{group.Key}"));
+        if (request.Rules.GroupBy(rule => rule.Id).Any(group => group.Count() > 1))
+            return OperationResult<ReplacementValidationSummary>.Failure(PatchDiagnostic("REPLACE_DUPLICATE_ID", "规则标识重复。", DiagnosticSeverity.Error));
         var edges = rules.ToDictionary(rule => rule.Id, _ => new List<Guid>());
         foreach (var rule in rules)
         {
@@ -208,8 +252,33 @@ public sealed class ReplacementRuleService : IReplacementRuleService
         foreach (var cycle in FindCycles(edges))
             diagnostics.Add(PatchDiagnostic("REPLACE_CYCLE",
                 $"替换规则形成循环：{string.Join(" → ", cycle.Select(id => rulesById[id].Source))}", DiagnosticSeverity.Error));
-        var counts = rules.ToDictionary(x => x.Id, x => request.IndexedTexts.Count(text => text.Contains(x.Source, StringComparison.Ordinal)));
-        var summary = new ReplacementValidationSummary(rules, diagnostics, counts);
+        var counts = new Dictionary<Guid, int>();
+        var occurrences = new Dictionary<Guid, int>();
+        foreach (var rule in rules)
+        {
+            var matched = 0;
+            var hits = 0;
+            if (rule.Source.Length > 0)
+            {
+                foreach (var text in request.IndexedTexts)
+                {
+                    var offset = text.IndexOf(rule.Source, StringComparison.Ordinal);
+                    if (offset < 0) continue;
+                    matched++;
+                    while (offset >= 0)
+                    {
+                        hits++;
+                        offset = text.IndexOf(rule.Source, offset + rule.Source.Length, StringComparison.Ordinal);
+                    }
+                }
+                if (matched == 0) diagnostics.Add(PatchDiagnostic("REPLACE_NO_MATCH", $"“{rule.Source}”未命中索引文本。"));
+                if (rules.Any(other => other.Source.Length > rule.Source.Length && other.Source.Contains(rule.Source, StringComparison.Ordinal)))
+                    diagnostics.Add(PatchDiagnostic("REPLACE_SUBSTRING", $"“{rule.Source}”也是其他规则原文的子串，须复核执行顺序。"));
+            }
+            counts[rule.Id] = matched;
+            occurrences[rule.Id] = hits;
+        }
+        var summary = new ReplacementValidationSummary(rules, diagnostics, counts) { Occurrences = occurrences };
         return new(diagnostics.Any(x => x.Severity == DiagnosticSeverity.Error) ? OperationStatus.Failed : diagnostics.Count > 0 ? OperationStatus.SucceededWithWarnings : OperationStatus.Succeeded, summary, diagnostics);
     }
 
@@ -219,17 +288,23 @@ public sealed class ReplacementRuleService : IReplacementRuleService
         var lines = new List<string>
         {
             "init python:",
-            "    if getattr(config.replace_text, '__name__', '') != 'rls_replace_text':",
+            // 初始化块每次重载都会重新执行：先保存外层原函数，若已是本模块生成的钩子则沿用其记录的原函数，避免链式自引用。
+            "    if getattr(config.replace_text, '__name__', '') == 'rls_replace_text':",
+            "        _rls_previous_replace_text = getattr(config.replace_text, '_rls_original', None)",
+            "    else:",
             "        _rls_previous_replace_text = config.replace_text",
             "    def rls_replace_text(s):",
             "        previous = getattr(store, '_rls_previous_replace_text', None)",
             "        if previous is not None:",
-            "            s = previous(s)",
-            $"        if _preferences.language != {Quote(language)}:",
-            "            return s"
+            "            s = previous(s)"
         };
+        // 语言限制放在函数内部并读取参数而不是按语言名内联比较：语言标识只影响是否执行替换，不会注入代码。
+        lines.Add($"        if _preferences.language != {Quote(language)}:");
+        lines.Add("            return s");
         lines.AddRange(enabled.Select(x => $"        s = s.replace({Quote(x.Source)}, {Quote(x.Replacement)})"));
-        lines.Add("        return s"); lines.Add("    config.replace_text = rls_replace_text");
+        lines.Add("        return s");
+        lines.Add("    rls_replace_text._rls_original = _rls_previous_replace_text");
+        lines.Add("    config.replace_text = rls_replace_text");
         return string.Join("\n", lines);
     }
     private static string Quote(string value) => "\"" + TextUtilities.EscapeRenPyString(value) + "\"";

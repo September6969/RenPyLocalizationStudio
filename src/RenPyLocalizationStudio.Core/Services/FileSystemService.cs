@@ -7,7 +7,11 @@ public sealed record ValidatedProjectPath(ProjectRoot Root, string FullPath, str
 public sealed record ValidatedExecutablePath(string FullPath, string Sha256 = "");
 public sealed record ValidatedToolPath(string FullPath, string Sha256 = "");
 public sealed record BinaryFileContent(byte[] Content, string Sha256);
-public sealed record AtomicWriteRequest(ValidatedProjectPath Target, byte[] Content, string? ExpectedSha256, string BackupSuffix = ".rls.bak", bool RequireTargetMissing = false);
+/// <summary>原子写请求。WrittenSha256 只在提交后回调中由实际写盘内容填入，用于日志记录真实写后哈希。</summary>
+public sealed record AtomicWriteRequest(ValidatedProjectPath Target, byte[] Content, string? ExpectedSha256, string BackupSuffix = ".rls.bak", bool RequireTargetMissing = false)
+{
+    public string? WrittenSha256 { get; init; }
+}
 public sealed record AtomicWriteSummary(string RelativePath, string Sha256, bool BackupCreated);
 public sealed record FileMoveRequest(ValidatedProjectPath Source, ValidatedProjectPath Target, string ExpectedSourceSha256);
 public sealed record FileMoveSummary(string SourceRelativePath, string TargetRelativePath);
@@ -195,6 +199,19 @@ public sealed class FileSystemService : IFileSystemService
         IProgress<ToolOperationProgress> progress,
         CancellationToken cancellationToken)
     {
+        try
+        {
+            return await ProjectWriteCoordination.ExclusiveAsync(request.Target.Root, false,
+                () => AtomicWriteLockedAsync(request, progress, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { return OperationResult<AtomicWriteSummary>.Cancelled(CancelledDiagnostic(request.Target.RelativePath)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { return OperationResult<AtomicWriteSummary>.Failure(FileDiagnostic("WRITE_LOCK_FAILED", ex.Message, request.Target.RelativePath)); }
+    }
+
+    private async Task<OperationResult<AtomicWriteSummary>> AtomicWriteLockedAsync(AtomicWriteRequest request,
+        IProgress<ToolOperationProgress> progress, CancellationToken cancellationToken)
+    {
         string? temporaryPath = null;
         try
         {
@@ -239,13 +256,28 @@ public sealed class FileSystemService : IFileSystemService
                 stream.Flush(true);
             }
 
+            var checkedPath = ValidateProjectPath(request.Target.Root, request.Target.RelativePath);
+            if (!checkedPath.IsSuccess || checkedPath.Value is null) return new(checkedPath.Status, null, checkedPath.Diagnostics);
+            if (request.RequireTargetMissing && File.Exists(target) || request.ExpectedSha256 != null &&
+                (!File.Exists(target) || !string.Equals(await ComputeHashAsync(target, cancellationToken).ConfigureAwait(false),
+                    request.ExpectedSha256, StringComparison.OrdinalIgnoreCase)))
+                return OperationResult<AtomicWriteSummary>.Failure(FileDiagnostic("EXTERNAL_MODIFICATION", "文件在准备提交时发生变化。", request.Target.RelativePath));
+            if (ProjectWriteCoordination.IsAgentCommit)
+            {
+                ProjectWriteCoordination.CheckEditors(request.Target.Root);
+                ProjectWriteCoordination.CheckWritePath(target);
+                ProjectWriteCoordination.CheckWritePath(target + request.BackupSuffix);
+            }
             var backupCreated = false;
             if (File.Exists(target))
             {
                 progress.Report(ToolOperationProgress.Create(ToolOperationStage.BackingUp, "正在创建备份", relativePath: request.Target.RelativePath));
-                File.Copy(target, target + request.BackupSuffix, true);
+                if (string.IsNullOrWhiteSpace(request.BackupSuffix) || request.BackupSuffix.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                    return OperationResult<AtomicWriteSummary>.Failure(FileDiagnostic("INVALID_BACKUP_SUFFIX", "备份后缀无效。", request.Target.RelativePath));
+                var backup = ValidateProjectPath(request.Target.Root, request.Target.RelativePath + request.BackupSuffix);
+                if (backup.Value is null || !backup.IsSuccess) return new(backup.Status, null, backup.Diagnostics);
+                File.Replace(temporaryPath, target, backup.Value.FullPath);
                 backupCreated = true;
-                File.Move(temporaryPath, target, true);
             }
             else
             {
@@ -300,6 +332,12 @@ public sealed class FileSystemService : IFileSystemService
                     SuggestedAction: "重新生成预览后再执行。"));
 
             progress.Report(ToolOperationProgress.Create(ToolOperationStage.Writing, "正在重命名", relativePath: source.Value.RelativePath));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (ProjectWriteCoordination.IsAgentCommit)
+            {
+                ProjectWriteCoordination.CheckWritePath(source.Value.FullPath);
+                ProjectWriteCoordination.CheckWritePath(target.Value.FullPath);
+            }
             Directory.CreateDirectory(Path.GetDirectoryName(target.Value.FullPath)!);
             File.Move(source.Value.FullPath, target.Value.FullPath);
             return OperationResult<FileMoveSummary>.Success(new FileMoveSummary(source.Value.RelativePath, target.Value.RelativePath));

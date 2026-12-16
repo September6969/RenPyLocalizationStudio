@@ -178,9 +178,12 @@ public sealed partial class TranslationInspectorViewModel : WorkspaceInspectorVi
     [GeneratedRegex(@"\[[^\]\r\n]+\]|%\([^)]+\)[#0\- +]?[0-9.*]*[a-zA-Z]|%(?:[#0\- +]?[0-9.*]*)[a-zA-Z]|\{/?[^{}\r\n]+\}")]
     private static partial Regex PlaceholderTokenRegex();
 
-    public TranslationInspectorViewModel(TaskCenterViewModel tasks)
+    private readonly Func<bool>? _beforeEdit;
+
+    public TranslationInspectorViewModel(TaskCenterViewModel tasks, Func<bool>? beforeEdit = null)
     {
         _tasks = tasks;
+        _beforeEdit = beforeEdit;
         UnifyConflictCommand = new RelayCommand(UnifyConflict, () => _target?.HasConflict == true);
         _tasks.PropertyChanged += OnTaskCenterPropertyChanged;
     }
@@ -207,7 +210,8 @@ public sealed partial class TranslationInspectorViewModel : WorkspaceInspectorVi
         get => _translationText;
         set
         {
-            if (!_updating && _tasks.IsBusy) return;
+            if (_translationText == value) return;
+            if (!_updating && (_tasks.IsBusy || _target is not null && _beforeEdit?.Invoke() == false)) return;
             if (!SetProperty(ref _translationText, value) || _updating || _target is null) return;
             _target.SetTranslation(value);
             ValidationMessage = string.Join(Environment.NewLine, _validator.Validate(_target.Source, value).Select(x => x.Message));
@@ -260,7 +264,8 @@ public sealed partial class TranslationInspectorViewModel : WorkspaceInspectorVi
 
     private void UnifyConflict()
     {
-        _target?.SharedString?.Unify(TranslationText);
+        if (_target?.SharedString is not { } shared || _beforeEdit?.Invoke() == false) return;
+        shared.Unify(TranslationText);
         OnPropertyChanged(nameof(HasConflict));
         UnifyConflictCommand.NotifyCanExecuteChanged();
         TranslationChanged?.Invoke(this, EventArgs.Empty);
@@ -308,7 +313,7 @@ public sealed partial class TranslationWorkspaceViewModel : WorkspaceViewModelBa
         _ownsImagePreviewService = imagePreviewService is null;
         Sidebar = new TranslationSidebarViewModel(this);
         Main = new TranslationMainContentViewModel(this);
-        Inspector = new TranslationInspectorViewModel(session.Tasks);
+        Inspector = new TranslationInspectorViewModel(session.Tasks, () => session.TryBeginTranslationEdit());
         ImagePreview = new ImagePreviewViewModel { IsCollapsed = session.UiLayout.PreviewCollapsed };
         OpenSelectedCommand = new RelayCommand(OpenSelected);
         NavigateBookmarkCommand = new RelayCommand<ContentItem>(NavigateBookmarkToSource,
@@ -577,6 +582,8 @@ public sealed partial class TranslationWorkspaceViewModel : WorkspaceViewModelBa
         var savedUndoEdited = _bulkUndoEdited;
         var savedEditorialUndo = _session.IsReloadingAfterSave ? _editorialUndo : null;
         ResetOperations();
+        // 新快照重建了全部条目对象：保存后按身份把人工撤销重绑到新快照，重新分析则弃用撤销历史。
+        ClearUndoAfterSave();
         if (snapshot is not null && savedUndo is not null) RebindSavedUndo(snapshot, savedUndo, savedUndoEdited);
         if (_bulkUndo is not null) _editorialUndo = savedEditorialUndo;
         _translationMemory = snapshot is null ? null : new TranslationMemoryIndex(snapshot);

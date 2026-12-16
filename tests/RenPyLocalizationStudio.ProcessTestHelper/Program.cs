@@ -18,6 +18,14 @@ switch (mode)
         await Task.Delay(1500);
         Console.WriteLine("done");
         break;
+    case "hold-writer":
+        using (new FileStream(args[1], FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            Console.WriteLine("locked");
+            Console.Out.Flush();
+            await Console.In.ReadLineAsync();
+        }
+        break;
     case "environment":
         Console.WriteLine(Environment.GetEnvironmentVariable("RLS_ALLOWED") ?? "missing-allowed");
         Console.WriteLine(Environment.GetEnvironmentVariable("RLS_SHOULD_NOT_LEAK") ?? "missing-secret");

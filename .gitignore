@@ -8,6 +8,11 @@ TestResults/
 *.rpy.rft.bak
 *.rft.tmp
 *.rls.bak
+
+# Agent 任务包与本地运行状态
+agent_workspace/
+.rls-agent/
+*.agent.zip
 *.tmp
 __pycache__/
 *.pyc

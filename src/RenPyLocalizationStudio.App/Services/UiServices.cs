@@ -27,6 +27,10 @@ public interface IFileDialogService
 {
     string? SelectProjectFolder(string? initialDirectory);
     string? SelectSdkExecutable(string? initialPath);
+    /// <summary>选择离线 Agent 任务文件夹或 ZIP 包；默认实现返回空，测试替身可覆盖。</summary>
+    string? SelectAgentPackage(string? initialPath) => null;
+    /// <summary>选择解压后的 Agent 任务包文件夹。</summary>
+    string? SelectAgentPackageFolder(string? initialPath) => null;
 }
 
 public interface IConfirmationService
@@ -38,6 +42,7 @@ public interface IConfirmationService
 
 public interface IThemeService
 {
+    void SetLight(bool enabled) { }
     string AccentColor { get; }
     bool TryApplyAccent(string color, out string? error);
 }
@@ -53,6 +58,31 @@ public sealed class FileDialogService : IFileDialogService
         };
         return dialog.ShowDialog() == true ? dialog.FolderName : null;
     }
+
+    public string? SelectAgentPackage(string? initialPath)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择 Agent 结果包或 JSONL",
+            Filter = "Agent 任务包或 JSONL (*.zip;*.jsonl)|*.zip;*.jsonl",
+            InitialDirectory = AgentImportDirectory(initialPath)
+        };
+        return dialog.ShowDialog() == true ? dialog.FileName : null;
+    }
+
+    public string? SelectAgentPackageFolder(string? initialPath)
+    {
+        var folder = new OpenFolderDialog
+        {
+            Title = "选择解压后的 Agent 任务包文件夹",
+            InitialDirectory = AgentImportDirectory(initialPath)
+        };
+        return folder.ShowDialog() == true ? folder.FolderName : null;
+    }
+
+    private static string AgentImportDirectory(string? path) =>
+        File.Exists(path) ? Path.GetDirectoryName(path)! : Directory.Exists(path) ? path :
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
     public string? SelectSdkExecutable(string? initialPath)
     {
@@ -358,11 +388,44 @@ public sealed class ThemeService : IThemeService, IDisposable
         if (e.PropertyName is nameof(SystemParameters.HighContrast) or nameof(SystemParameters.ClientAreaAnimation))
             Application.Current.Dispatcher.Invoke(RefreshSystemPalette);
     }
+    private bool _light;
+    public void SetLight(bool enabled)
+    {
+        _light = enabled;
+        RefreshSystemPalette();
+    }
+    private static readonly Dictionary<string, string> LightPalette = new()
+    {
+        ["BackgroundLevel0"] = "#FFFFFF",
+        ["BackgroundLevel1"] = "#F4F6F8",
+        ["BackgroundLevel2"] = "#E8EDF2",
+        ["TextPrimaryBrush"] = "#18222D",
+        ["TextMutedBrush"] = "#495665",
+        ["TextSubtleBrush"] = "#536173",
+        ["DialogueTextBrush"] = "#223040",
+        ["SpeakerTextBrush"] = "#485767",
+        ["PathTextBrush"] = "#536173",
+        ["LabelSurfaceBrush"] = "#EFF2F6",
+        ["CodeEditorSurfaceBrush"] = "#FBFCFD",
+        ["CodeEditorBorderBrush"] = "#AAB4BF",
+        ["BorderSubtleBrush"] = "#D4DCE4",
+        ["BorderDefaultBrush"] = "#BAC5D0",
+        ["BorderStrongBrush"] = "#8794A3",
+        ["HoverSurfaceBrush"] = "#10000000",
+        ["PressedSurfaceBrush"] = "#18000000",
+        ["SemanticErrorBrush"] = "#A22B2B",
+        ["SemanticWarningBrush"] = "#805800",
+        ["SemanticSuccessBrush"] = "#196533"
+    };
     private void RefreshSystemPalette()
     {
         _colorTimer?.Stop(); _colorTimer = null;
         var resources = Application.Current.Resources;
         foreach (var (key, value) in _darkPalette) resources[key] = value;
+        resources["StudioLightAppearance"] = _light;
+        if (_light)
+            foreach (var (key, value) in LightPalette)
+                resources[key] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(value));
         if (SystemParameters.HighContrast)
         {
             foreach (var key in _darkPalette.Keys)
@@ -504,7 +567,7 @@ public sealed record AppSettings(
     string? LastTranslationItemId = null,
     string? LastTranslationViewMode = null,
     string? LastTranslationGroupingMode = null,
-    IReadOnlyList<TranslationWorkspaceState>? TranslationWorkspaces = null, UiLayoutSettings? UiLayout = null);
+    IReadOnlyList<TranslationWorkspaceState>? TranslationWorkspaces = null, UiLayoutSettings? UiLayout = null, bool LightAppearance = false);
 
 public sealed class AppSettingsStore
 {

@@ -109,6 +109,20 @@ public sealed class TranslationInteractionTests
         Assert.Equal("第二条", second.TranslationText);
     });
 
+    [Fact]
+    public void 编辑被拒绝时还原真实编辑器的显示文本() => RunSta(() =>
+    {
+        var unit = CreateUnit("原译文");
+        using var inspector = new TranslationInspectorViewModel(new TaskCenterViewModel(), () => false);
+        inspector.SetTarget(EditorTarget.ForUnit(unit));
+        var editor = CreateEditor(inspector);
+        editor.Document.Replace(0, editor.Document.TextLength, "未取得租约");
+        editor.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        Assert.Equal("原译文", editor.Text);
+        Assert.Equal("原译文", unit.TranslationText);
+        Assert.False(unit.IsDirty);
+    });
+
     private static TextEditor CreateEditor(TranslationInspectorViewModel inspector)
     {
         var editor = new TextEditor();

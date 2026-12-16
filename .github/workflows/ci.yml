@@ -29,6 +29,11 @@ jobs:
         run: dotnet build RenPyLocalizationStudio.sln -c Release --no-restore
       - name: Test
         run: dotnet test RenPyLocalizationStudio.sln -c Release --no-build
+      - name: Verify Agent folder and ZIP exchange
+        shell: pwsh
+        run: ./scripts/verify-agent-cli.ps1 -Cli ./src/RenPyLocalizationStudio.Cli/bin/Release/net10.0-windows10.0.26100.0/rls.dll
+      - name: Verify MCP stdio protocol
+        run: python tests/tooling/test_agent_mcp.py src/RenPyLocalizationStudio.Cli/bin/Release/net10.0-windows10.0.26100.0/rls.dll src/RenPyLocalizationStudio.Mcp/bin/Release/net10.0-windows10.0.26100.0/rls-mcp.dll tests/Fixtures/SdkProject
       - name: Verify WPF workspace controls
         run: dotnet run --project scripts/UiProbe -c Release -- artifacts/ui-verification
       - name: Cache Ren'Py SDK and tool downloads
@@ -55,7 +60,9 @@ jobs:
           }
       - name: Ren'Py SDK lint fixture
         shell: pwsh
-        run: ./scripts/verify-sdk-lint.ps1 -SdkExe ./.ci/renpy-8.5.2-sdk/renpy.exe
+        run: |
+          ./scripts/verify-sdk-lint.ps1 -SdkExe ./.ci/renpy-8.5.2-sdk/renpy.exe
+          ./scripts/verify-sdk-lint.ps1 -SdkExe ./.ci/renpy-8.5.2-sdk/renpy.exe -FixtureName AgentProject
       - name: Build complete framework-dependent package
         shell: pwsh
         env:

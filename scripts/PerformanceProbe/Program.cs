@@ -16,6 +16,20 @@ internal static class Program
     {
         var app = new Application();
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+        if (args is ["--agent", var size])
+        {
+            var watch = Stopwatch.StartNew();
+            var previous = 0d;
+            var maxGap = 0d;
+            var timer = new DispatcherTimer(DispatcherPriority.Send) { Interval = TimeSpan.FromMilliseconds(10) };
+            timer.Tick += (_, _) => { var now = watch.Elapsed.TotalMilliseconds; maxGap = Math.Max(maxGap, now - previous); previous = now; };
+            timer.Start();
+            var run = Task.Run(() => AgentBenchmark.RunAsync(int.Parse(size)));
+            Wait(run);
+            timer.Stop();
+            Console.WriteLine(JsonSerializer.Serialize(new { metrics = run.Result, dispatcherGapMs = Math.Max(maxGap, watch.Elapsed.TotalMilliseconds - previous) }));
+            return;
+        }
         var results = new List<Measurement>();
         foreach (var count in new[] { 10000, 50000 })
         {

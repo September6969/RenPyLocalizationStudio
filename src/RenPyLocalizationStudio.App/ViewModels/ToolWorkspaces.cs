@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.Input;
 using CommunityToolkit.Mvvm.Messaging;
 using RenPyLocalizationStudio.App.Services;
 using RenPyLocalizationStudio.Core;
+using RenPyLocalizationStudio.Core.Agent;
 using RenPyLocalizationStudio.Core.Services;
 
 namespace RenPyLocalizationStudio.App.ViewModels;
@@ -221,7 +222,9 @@ public sealed class ExtraTextRowViewModel : ObservableObject
     public string Kind => Candidate.Kind.ToString();
     public string Confidence => Candidate.Confidence.ToString();
     public bool AlreadyTranslated => Candidate.AlreadyTranslated;
-    public bool CanSelect => !AlreadyTranslated;
+    public bool EmptyNative => Candidate.EmptyNative;
+    // 官方 TL 的空译文应回到“请填写”状态优先回填，不再另写额外字符串，避免同一 old 出现两处定义。
+    public bool CanSelect => !AlreadyTranslated && !EmptyNative;
     public bool IsSelected { get => _isSelected; set => SetProperty(ref _isSelected, value); }
     public string Translation { get => _translation; set => SetProperty(ref _translation, value); }
 }
@@ -388,10 +391,22 @@ public sealed class ExtraTextWorkspaceViewModel : WorkspaceViewModelBase
         {
             if (!string.Equals(projectPath, _session.ProjectPath, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(language, _session.Language, StringComparison.OrdinalIgnoreCase)) return;
-            var relative = ProjectLayout.UnderGame(root.Value, "tl", language, "rls_extra_strings.rpy");
+            // 与 Agent 共用同一个受管额外字符串文件，写入前按结构化条目合并，保留既有条目与标记外内容。
+            var relative = AgentExtraStrings.RelativePath(language);
             var entries = await LoadManagedExtraStringsAsync(root.Value, relative, language, token);
-            foreach (var item in selected) entries[item.Text] = item.Translation;
-            var module = _patch.CreateExtraStringsModule(language, entries.Select(x => (x.Key, x.Value)));
+            var merged = await Task.Run(() =>
+            {
+                var operations = new List<AgentExtraEntry>();
+                foreach (var item in selected)
+                {
+                    var expected = entries.GetValueOrDefault(item.Text);
+                    operations.Add(expected is null
+                        ? new(AgentExtraOperation.Add, item.Text, item.Translation)
+                        : new(AgentExtraOperation.Update, item.Text, item.Translation, expected));
+                }
+                return AgentExtraStrings.Merge(entries.Select(pair => (pair.Key, pair.Value)).ToArray(), operations, language).Entries;
+            }, token);
+            var module = _patch.CreateExtraStringsModule(language, merged);
             var request = new ManagedPatchRequest(root.Value, relative, [module]);
             var result = await _patch.ExecuteAsync(new ManagedPatchWriteRequest(request, true), _session.Tasks.CreateProgress(), token);
             if (result.Status == OperationStatus.Cancelled) _session.Tasks.StatusMessage = "额外文本写入已取消。";
@@ -417,20 +432,9 @@ public sealed class ExtraTextWorkspaceViewModel : WorkspaceViewModelBase
         var read = await _fileSystem.ReadUtf8Async(path.Value, cancellationToken);
         if (!read.IsSuccess || read.Value is null) return entries;
 
-        const string beginMarker = "# RLS-ZZZ-BEGIN EXTRASTRINGS";
-        const string endMarker = "# RLS-ZZZ-END EXTRASTRINGS";
-        var begin = read.Value.Text.IndexOf(beginMarker, StringComparison.Ordinal);
-        var end = begin < 0 ? -1 : read.Value.Text.IndexOf(endMarker, begin + beginMarker.Length, StringComparison.Ordinal);
-        if (begin < 0 || end < 0) return entries;
-
-        var document = new TlParser().Parse(read.Value, relativePath, language);
-        foreach (var unit in document.Units.Where(unit => unit.Kind == TranslationUnitKind.String &&
-                                                          unit.OldText is not null &&
-                                                          unit.BlockSpan.Start >= begin &&
-                                                          unit.BlockSpan.End <= end))
-        {
-            entries[unit.OldText!] = unit.TranslationText;
-        }
+        const string moduleName = "EXTRASTRINGS";
+        if (AgentProjectTools.ManagedBlock(read.Value.Text, moduleName) is not { } lines) return entries;
+        foreach (var (oldText, newText) in AgentExtraStrings.Parse(lines)) entries[oldText] = newText;
         return entries;
     }
 

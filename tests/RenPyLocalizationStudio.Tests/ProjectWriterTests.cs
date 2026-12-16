@@ -6,6 +6,37 @@ namespace RenPyLocalizationStudio.Tests;
 
 public sealed class ProjectWriterTests
 {
+    [Fact]
+    public async Task 写入中的授权失败保留已提交文件的摘要()
+    {
+        await using var project = await TestFiles.CreateProjectAsync(Source, Tl);
+        var extra = Path.Combine(Path.GetDirectoryName(project.TlPath)!, "extra.rpy");
+        await File.WriteAllTextAsync(extra, "translate schinese strings:\n    old \"Inventory\"\n    new \"\"\n");
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        foreach (var entry in snapshot.SharedStrings)
+            entry.Translation = entry.OldText == "Inventory" ? "背包" : "选项";
+        var attempts = new List<string>();
+        var writer = new ProjectWriter(new FileSystemService())
+        {
+            BeforeCommit = request =>
+            {
+                attempts.Add(request.Target.FullPath);
+                if (attempts.Count == 2) throw new UnauthorizedAccessException("测试暂停后续写入。");
+            }
+        };
+        var summary = await writer.ExecuteAsync(new(snapshot, false, true), new Progress<ToolOperationProgress>(), default);
+        Assert.Equal(OperationStatus.Failed, summary.Status);
+        Assert.Equal(2, attempts.Count);
+        var files = Assert.IsType<SaveSummary>(summary.Value).Files;
+        Assert.Equal(SaveFileStatus.Saved, files[0].Status);
+        Assert.Equal(SaveFileStatus.Failed, files[1].Status);
+        Assert.Equal("SAVE_COMMIT_REJECTED", Assert.Single(files[1].Diagnostics).Code);
+        var first = attempts[0] == extra ? "背包" : "选项";
+        var second = attempts[1] == extra ? "背包" : "选项";
+        Assert.Contains(first, await File.ReadAllTextAsync(attempts[0]));
+        Assert.DoesNotContain(second, await File.ReadAllTextAsync(attempts[1]));
+    }
+
     private const string Source = """
 label start:
     "Hello, [player_name]!"

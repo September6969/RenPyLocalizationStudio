@@ -55,18 +55,38 @@ public static class GlossaryChecker
         foreach (var term in terms)
         {
             if (string.IsNullOrWhiteSpace(term.Source) || string.IsNullOrWhiteSpace(term.Preferred)) continue;
-            var comparison = term.CaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
             // 英文词边界避免 Ann 命中 Annette；中文术语按连续文本匹配。
             var pattern = (char.IsAsciiLetterOrDigit(term.Source[0]) ? @"(?<![\p{L}\p{N}_])" : "") + Regex.Escape(term.Source)
                 + (char.IsAsciiLetterOrDigit(term.Source[^1]) ? @"(?![\p{L}\p{N}_])" : "");
             if (!Regex.IsMatch(original, pattern, RegexOptions.CultureInvariant | (term.CaseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase), TimeSpan.FromMilliseconds(100))) continue;
-            if (!translation.Contains(term.Preferred, comparison))
+            if (!ContainsTerm(translation, term.Preferred, term.CaseSensitive))
                 diagnostics.Add(new(DiagnosticSeverity.Warning, "GLOSSARY_PREFERRED", $"术语 {term.Source} 推荐译为「{term.Preferred}」。", Category: DiagnosticCategory.Translation));
             foreach (var forbidden in term.Forbidden.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
-                if (translation.Contains(forbidden, comparison))
+                if (ContainsTerm(translation, forbidden, term.CaseSensitive))
                     diagnostics.Add(new(DiagnosticSeverity.Warning, "GLOSSARY_FORBIDDEN", $"术语 {term.Source} 使用了禁用译名「{forbidden}」。", Category: DiagnosticCategory.Translation));
         }
         return diagnostics;
+    }
+
+    /// <summary>
+    /// 术语出现判定：以拉丁字母或数字开头/结尾的术语使用词边界，中文等连续文字按字面包含，
+    /// 避免“Ann”命中“Annette”，也避免“翻译”与“翻”这类 C# 子串误判。</summary>
+    internal static bool ContainsTerm(string text, string term, bool caseSensitive)
+    {
+        if (string.IsNullOrEmpty(term)) return false;
+        var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        var start = 0;
+        while (start <= text.Length - term.Length)
+        {
+            var index = text.IndexOf(term, start, comparison);
+            if (index < 0) return false;
+            var left = index == 0 || !(char.IsAsciiLetterOrDigit(term[0]) && char.IsLetterOrDigit(text[index - 1]));
+            var endIndex = index + term.Length;
+            var right = endIndex == text.Length || !(char.IsAsciiLetterOrDigit(term[^1]) && char.IsLetterOrDigit(text[endIndex]));
+            if (left && right) return true;
+            start = index + 1;
+        }
+        return false;
     }
 }
 

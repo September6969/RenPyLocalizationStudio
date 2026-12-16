@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using RenPyLocalizationStudio.App.Services;
 using RenPyLocalizationStudio.Core;
+using RenPyLocalizationStudio.Core.Agent;
 using RenPyLocalizationStudio.Core.Services;
 
 namespace RenPyLocalizationStudio.App.ViewModels;
@@ -14,7 +15,7 @@ public sealed record SavedTranslationPosition(
     string? ViewMode,
     string? GroupingMode);
 
-public sealed class ProjectSessionViewModel : ObservableObject
+public sealed partial class ProjectSessionViewModel : ObservableObject
 {
     private readonly IProjectAnalysisService _analysisService;
     private readonly IProjectCatalogService _catalogService;
@@ -44,10 +45,16 @@ public sealed class ProjectSessionViewModel : ObservableObject
         Snapshot = snapshot;
     }
     private ProjectSnapshot? _snapshot;
+    private IDisposable? _translationEditLease;
     private long _languageRequestVersion;
     private long _scopeVersion;
     private long _autoSaveRevision;
     private long _persistedAutoSaveRevision;
+    private readonly AgentJobRegistry _agentRegistry;
+
+    /// <summary>Agent 任务登记；构造时可注入自定义目录，测试无需访问真实用户目录。</summary>
+    public AgentJobRegistry AgentRegistry => _agentRegistry;
+    public IFileDialogService FileDialog => _fileDialog;
 
     public ProjectSessionViewModel(
         IProjectAnalysisService analysisService,
@@ -58,8 +65,10 @@ public sealed class ProjectSessionViewModel : ObservableObject
         AppSettingsStore settings,
         IThemeService theme,
         TaskCenterViewModel tasks,
-        WorkspaceTaskCoordinator? taskCoordinator = null)
+        WorkspaceTaskCoordinator? taskCoordinator = null,
+        AgentJobRegistry? agentRegistry = null)
     {
+        _agentRegistry = agentRegistry ?? AgentJobRegistry.Default;
         _analysisService = analysisService;
         _catalogService = catalogService;
         _writer = writer;
@@ -74,6 +83,7 @@ public sealed class ProjectSessionViewModel : ObservableObject
         SaveCommand = new AsyncRelayCommand(() => SaveAsync(false), () => Snapshot is not null && !Tasks.IsBusy);
         SaveWithAnnotationsCommand = new AsyncRelayCommand(() => SaveAsync(true), () => Snapshot is not null && !Tasks.IsBusy);
         ForceSaveCommand = new AsyncRelayCommand(() => SaveAsync(false, forceOverwrite: true), () => Snapshot is not null && !Tasks.IsBusy);
+        ReloadExternalCommand = new AsyncRelayCommand(() => ReloadExternalAsync(), () => Snapshot is not null && !Tasks.IsBusy);
         Tasks.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(TaskCenterViewModel.IsBusy)) NotifyCommandStates();
@@ -153,8 +163,15 @@ public sealed class ProjectSessionViewModel : ObservableObject
         private set
         {
             if (!SetProperty(ref _snapshot, value)) return;
+            // 新快照以磁盘当前内容为基线：之前的任务绑定失效，外部写入与未保存状态重新计算。
+            _activeAgentJob = null;
+            _externalChange = null;
+            OnPropertyChanged(nameof(ActiveAgentJob));
+            OnPropertyChanged(nameof(ExternalChange));
+            OnPropertyChanged(nameof(ExternalChangeNotice));
+            OnPropertyChanged(nameof(HasExternalChange));
             SnapshotChanged?.Invoke(this, value);
-            OnPropertyChanged(nameof(HasUnsavedChanges));
+            NotifyTranslationDirtiness();
             NotifyCommandStates();
         }
     }
@@ -163,7 +180,54 @@ public sealed class ProjectSessionViewModel : ObservableObject
     private UiLayoutSettings _uiLayout = new();
     public UiLayoutSettings UiLayout { get => _uiLayout; private set => SetProperty(ref _uiLayout, value); }
     public void UpdateUiLayout(UiLayoutSettings layout) => UiLayout = layout.Normalize();
+    private bool _lightAppearance;
+    public bool LightAppearance
+    {
+        get => _lightAppearance;
+        set { if (SetProperty(ref _lightAppearance, value)) _theme.SetLight(value); }
+    }
     public bool HasUnsavedChanges => Snapshot?.TranslationUnits.Any(unit => unit.IsDirty) == true;
+
+    internal bool TryBeginTranslationEdit(bool mergingExternalChanges = false)
+    {
+        if (Snapshot is not { } snapshot || Tasks.IsBusy) return false;
+        if (_translationEditLease is not null) return true;
+        try
+        {
+            _translationEditLease = ProjectWriteCoordination.TryMarkEditing(new(snapshot.ProjectRoot));
+            if (_translationEditLease is null)
+            {
+                Tasks.StatusMessage = "另一个进程正在写入，请在写入结束后重试。";
+                return false;
+            }
+
+            if (mergingExternalChanges) return true;
+            CheckExternalChange();
+            if (!HasExternalChange) return true;
+
+            EndTranslationEdit();
+            Tasks.StatusMessage = ExternalChangeNotice;
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            EndTranslationEdit();
+            Tasks.StatusMessage = $"无法开启编辑：{ex.Message}";
+            return false;
+        }
+    }
+
+    internal void EndTranslationEdit()
+    {
+        _translationEditLease?.Dispose();
+        _translationEditLease = null;
+    }
+
+    internal void NotifyTranslationDirtiness()
+    {
+        if (!HasUnsavedChanges) EndTranslationEdit();
+        OnPropertyChanged(nameof(HasUnsavedChanges));
+    }
 
     public string SdkPath
     {
@@ -180,6 +244,7 @@ public sealed class ProjectSessionViewModel : ObservableObject
         if (load.Status == OperationStatus.Failed)
             Tasks.StatusMessage = load.Diagnostics.FirstOrDefault()?.Message ?? "设置读取失败，已使用默认设置。";
         UiLayout = (saved.UiLayout ?? new()).Normalize();
+        LightAppearance = saved.LightAppearance;
         _theme.TryApplyAccent(saved.AccentColor, out _);
         if (!string.IsNullOrWhiteSpace(saved.SdkPath)) _sdkPath = saved.SdkPath;
         AutoSaveEnabled = saved.AutoSaveEnabled;
@@ -293,7 +358,7 @@ public sealed class ProjectSessionViewModel : ObservableObject
     /// <summary>译文发生变化时启动可取消的防抖自动保存。</summary>
     public void ScheduleAutoSave()
     {
-        OnPropertyChanged(nameof(HasUnsavedChanges));
+        NotifyTranslationDirtiness();
         if (!AutoSaveEnabled || Snapshot is null || _taskCoordinator is null) return;
         var revision = Interlocked.Increment(ref _autoSaveRevision);
         _taskCoordinator.StartLatestAfterDelay(
@@ -327,7 +392,7 @@ public sealed class ProjectSessionViewModel : ObservableObject
                 AutoSaveEnabled,
                 positionIsCurrent ? _lastTranslationItemId : null,
                 positionIsCurrent ? _lastTranslationViewMode : null,
-                positionIsCurrent ? _lastTranslationGroupingMode : null, _workspaceStates.Values.ToArray(), UiLayout), cancellationToken);
+                positionIsCurrent ? _lastTranslationGroupingMode : null, _workspaceStates.Values.ToArray(), UiLayout, LightAppearance), cancellationToken);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -378,17 +443,19 @@ public sealed class ProjectSessionViewModel : ObservableObject
         bool forceOverwrite,
         CancellationToken cancellationToken)
     {
+        var agentTargets = AgentTargets(snapshot);
         var result = await _writer.ExecuteAsync(
-            new ProjectSaveRequest(snapshot, refreshAnnotations, allowWarnings, forceOverwrite),
+            new ProjectSaveRequest(snapshot, refreshAnnotations, allowWarnings, forceOverwrite) { TrackAgentTranslations = agentTargets is not null },
             Tasks.CreateProgress(),
             cancellationToken);
+        ReconcileAgentSave(snapshot, agentTargets, result);
         var errors = result.Diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error).ToArray();
         if (!result.IsSuccess || errors.Length > 0)
         {
             // 部分文件已提交时，也要让筛选与脏状态反映实际落盘结果。
             if (result.Value?.Files.Any(file => file.Status == SaveFileStatus.Saved) == true)
             {
-                OnPropertyChanged(nameof(HasUnsavedChanges));
+                NotifyTranslationDirtiness();
                 SaveCompleted?.Invoke(this, EventArgs.Empty);
             }
             if (result.Status != OperationStatus.Cancelled && showDiagnostics)
@@ -415,7 +482,7 @@ public sealed class ProjectSessionViewModel : ObservableObject
         Tasks.StatusMessage = reloadAfterSave
             ? $"已{(forceOverwrite ? "强制覆盖" : "安全")}保存 {result.Value?.SavedFiles ?? 0} 个文件；正在重新加载。"
             : $"自动保存完成：{result.Value?.SavedFiles ?? 0} 个文件。";
-        OnPropertyChanged(nameof(HasUnsavedChanges));
+        NotifyTranslationDirtiness();
         SaveCompleted?.Invoke(this, EventArgs.Empty);
         if (reloadAfterSave)
         {
@@ -522,5 +589,144 @@ public sealed class ProjectSessionViewModel : ObservableObject
         SaveCommand.NotifyCanExecuteChanged();
         SaveWithAnnotationsCommand.NotifyCanExecuteChanged();
         ForceSaveCommand.NotifyCanExecuteChanged();
+        ReloadExternalCommand?.NotifyCanExecuteChanged();
+    }
+}
+
+/// <summary>Agent 交互点：应用记录状态、任务绑定与重新核对。</summary>
+public sealed partial class ProjectSessionViewModel
+{
+    private AgentJob? _activeAgentJob;
+    private AgentExternalChange? _externalChange;
+
+    /// <summary>当前在 Agent 工作区选中的本机任务；为空表示只监控普通项目文件。</summary>
+    public AgentJob? ActiveAgentJob
+    {
+        get => _activeAgentJob;
+        set
+        {
+            if (ReferenceEquals(_activeAgentJob, value)) return;
+            _activeAgentJob = value;
+            _externalChange = null;
+            OnPropertyChanged(nameof(ActiveAgentJob));
+            OnPropertyChanged(nameof(ExternalChangeNotice));
+            OnPropertyChanged(nameof(HasExternalChange));
+        }
+    }
+
+    /// <summary>最近一次外部写入检测结果。存在时保存与接受会被阻止，避免覆盖 CLI/MCP 的结果。</summary>
+    public AgentExternalChange? ExternalChange
+    {
+        get => _externalChange;
+        private set
+        {
+            if (Equals(_externalChange, value)) return;
+            _externalChange = value;
+            OnPropertyChanged(nameof(ExternalChange));
+            OnPropertyChanged(nameof(ExternalChangeNotice));
+            OnPropertyChanged(nameof(HasExternalChange));
+        }
+    }
+
+    public bool HasExternalChange => _externalChange is not null;
+    public string ExternalChangeNotice => _externalChange is { } change
+        ? $"自分析以来检测到外部写入（{change.Files.Count} 个文件，修订 {change.Checkpoint}）。请重新加载后再保存。"
+        : string.Empty;
+
+    /// <summary>立即重新加载（外部写入提示中的按钮）。</summary>
+    public IAsyncRelayCommand ReloadExternalCommand { get; set; } = null!;
+
+    /// <summary>后台轮询间隔；测试可缩短。</summary>
+    public TimeSpan ExternalChangePollInterval { get; set; } = TimeSpan.FromSeconds(1.5);
+    private CancellationTokenSource? _watch;
+
+    /// <summary>开始轮询外部写入；重复调用不会产生多个观察者。</summary>
+    public void StartExternalChangeWatch()
+    {
+        if (_watch is not null) return;
+        _watch = new CancellationTokenSource();
+        _ = WatchAsync(_watch.Token);
+    }
+
+    public void StopExternalChangeWatch()
+    {
+        _watch?.Cancel();
+        _watch?.Dispose();
+        _watch = null;
+    }
+
+    private async Task WatchAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try { await Task.Delay(ExternalChangePollInterval, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            try { CheckExternalChange(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+        }
+    }
+
+    /// <summary>立即探测一次。探测只读磁盘，不持写锁；外部写入进行中时由保存时的哈希校验兜底。</summary>
+    public void CheckExternalChange()
+    {
+        if (Snapshot is not { } snapshot || Tasks.IsBusy) return;
+        if (_activeAgentJob is { } job && job.Manifest.ProjectId == AgentPackage.ProjectId(snapshot) && job.Manifest.Language == snapshot.Language)
+            ExternalChange = _agentRegistry.Probe(snapshot, job);
+        else
+        {
+            var files = _agentRegistry.Probe(snapshot);
+            ExternalChange = files.Count == 0 ? null : new AgentExternalChange(0, files, DateTime.UtcNow);
+        }
+    }
+
+    /// <summary>外部写入存在时重新分析项目；丢弃的内存编辑必须先得到用户确认。</summary>
+    public async Task<bool> ReloadExternalAsync(CancellationToken token = default)
+    {
+        if (Snapshot is null) return false;
+        if (HasUnsavedChanges && !_confirmation.Confirm("外部写入", "磁盘上的译文已被其他程序更新。重新加载将放弃未保存的编辑，是否继续？", MessageBoxImage.Warning))
+            return false;
+        await AnalyzeCoreAsync(token);
+        if (Snapshot is not null) ExternalChange = null;
+        return true;
+    }
+
+    /// <summary>
+    /// 收集已接受的修订和本次人工修改的条目；只有可核对的写盘证据才能推动状态。
+    /// </summary>
+    private AgentSaveTargets? AgentTargets(ProjectSnapshot snapshot)
+    {
+        if (_activeAgentJob is not { } job) return null;
+        if (job.Manifest.ProjectId != AgentPackage.ProjectId(snapshot) || job.Manifest.Language != snapshot.Language) return null;
+        var suspended = job.Applications().Where(entry => entry.State is AgentApplicationState.Accepted or AgentApplicationState.Partial)
+            .Select(entry => entry.Key).ToHashSet(StringComparer.Ordinal);
+        var keys = new List<string>();
+        foreach (var row in TranslationReadSnapshot.Capture(snapshot))
+        {
+            var key = TranslationIdentity.Key(row);
+            var dirty = row.Unit is { IsDirty: true } || row.Shared?.Definitions.Any(definition => definition.IsDirty) == true;
+            if (dirty || suspended.Contains(key)) keys.Add(key);
+        }
+        return keys.Count == 0 ? null : new AgentSaveTargets(job, keys.Distinct(StringComparer.Ordinal).ToArray());
+    }
+
+    private sealed record AgentSaveTargets(AgentJob Job, IReadOnlyList<string> Keys);
+
+    /// <summary>保存后把逐文件结果对账到共享应用记录；异常只记录日志，不掩盖保存本身的成功结果。</summary>
+    private void ReconcileAgentSave(ProjectSnapshot snapshot, AgentSaveTargets? targets, OperationResult<SaveSummary> result)
+    {
+        if (targets is null || targets.Keys.Count == 0) return;
+        try
+        {
+            var files = AgentSaveReconciliation.FromSummary(result.Value?.Files ?? [], snapshot);
+            var outcome = AgentSaveReconciliation.Reconcile(snapshot, targets.Job, targets.Keys, files, result.Status == OperationStatus.Cancelled, "desktop");
+            // 只有实际落盘的文件才算已应用；部分写入、未触达与失败的条目分别计数，避免把“接受/尝试”当成“已应用”。
+            if (outcome.Status is not ("noop" or "applied"))
+                Tasks.StatusMessage = $"Agent 应用记录：已应用 {outcome.Applied.Count}，部分应用 {outcome.Partial.Count}，" +
+                    $"未写入 {outcome.Failed.Count - outcome.Partial.Count}，待审核 {outcome.Unchanged.Count}，失效 {outcome.Invalidated.Count}。";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            Tasks.Logs.Add(new ToolLogEntry($"Agent 应用记录更新失败：{ex.Message}", "Error"));
+        }
     }
 }
