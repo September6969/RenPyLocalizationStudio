@@ -1,19 +1,21 @@
 using System.Text;
-using System.Text.RegularExpressions;
 
 namespace RenPyLocalizationStudio.Core;
 
-internal static partial class TextUtilities
+internal static class TextUtilities
 {
-    [GeneratedRegex("^([ \\t]*)")]
-    private static partial Regex LeadingWhitespaceRegex();
-
     public static int GetIndent(string line)
     {
-        var whitespace = LeadingWhitespaceRegex().Match(line).Groups[1].Value;
+        // Preserve the argument name used by the regex match for null inputs.
+        ArgumentNullException.ThrowIfNull(line, "input");
         var indent = 0;
-        foreach (var character in whitespace)
+        foreach (var character in line)
         {
+            if (character is not (' ' or '\t'))
+            {
+                break;
+            }
+
             indent += character == '\t' ? 4 : 1;
         }
 
