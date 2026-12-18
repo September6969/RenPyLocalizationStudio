@@ -160,4 +160,50 @@ label start:
         Assert.Contains(snapshot.Graph.Edges, edge =>
             edge.FromId == returnNode.Id && edge.ToId == continuation.Id && edge.Kind == FlowEdgeKind.Return);
     }
+
+    [Fact]
+    public async Task Analyze_重复跨文件Call按调用与Return顺序补边且保留文件内边说明()
+    {
+        const string caller = """
+            label start:
+                call sub
+                "First"
+                call sub
+                "Second"
+            """;
+        const string callee = """
+            label sub:
+                if flag:
+                    return
+                return
+
+            label .unused:
+                return
+
+            label local:
+                call sub
+                "Local"
+            """;
+        await using var project = await TestFiles.CreateProjectAsync(caller, "translate schinese strings:\n");
+        await File.WriteAllTextAsync(Path.Combine(project.Root, "game", "sub.rpy"), callee);
+
+        var snapshot = await TestFiles.AnalyzeAsync(project.Root);
+        var first = snapshot.Graph.Nodes.Single(node => node.OriginalText == "First").Id;
+        var second = snapshot.Graph.Nodes.Single(node => node.OriginalText == "Second").Id;
+        var local = snapshot.Graph.Nodes.Single(node => node.OriginalText == "Local").Id;
+        const string nestedReturn = "game/sub.rpy:3:Return";
+        const string plainReturn = "game/sub.rpy:4:Return";
+
+        Assert.Equal(
+            new[]
+            {
+                new FlowEdge(nestedReturn, local, FlowEdgeKind.Return, $"return → {local}"),
+                new FlowEdge(plainReturn, local, FlowEdgeKind.Return, $"return → {local}"),
+                new FlowEdge(nestedReturn, first, FlowEdgeKind.Return),
+                new FlowEdge(plainReturn, first, FlowEdgeKind.Return),
+                new FlowEdge(nestedReturn, second, FlowEdgeKind.Return),
+                new FlowEdge(plainReturn, second, FlowEdgeKind.Return)
+            },
+            snapshot.Graph.Edges.Where(edge => edge.Kind == FlowEdgeKind.Return).ToArray());
+    }
 }
