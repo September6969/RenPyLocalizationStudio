@@ -137,20 +137,20 @@ public sealed class TranslationBindingStageTests
         string? oldText = null,
         string? original = null,
         string translation = "") => new()
-    {
-        Kind = kind,
-        Language = "schinese",
-        FilePath = "tl.rpy",
-        RelativeTlPath = "game/tl/schinese/tl.rpy",
-        HeaderLine = header,
-        BlockSpan = new TextSpan(0, 0),
-        SourcePath = "Game/Script.rpy",
-        SourceLine = line,
-        Identifier = kind == TranslationUnitKind.Dialogue ? $"dialogue_{header}" : null,
-        OldText = oldText,
-        OriginalStatement = original,
-        TranslationText = translation
-    };
+        {
+            Kind = kind,
+            Language = "schinese",
+            FilePath = "tl.rpy",
+            RelativeTlPath = "game/tl/schinese/tl.rpy",
+            HeaderLine = header,
+            BlockSpan = new TextSpan(0, 0),
+            SourcePath = "Game/Script.rpy",
+            SourceLine = line,
+            Identifier = kind == TranslationUnitKind.Dialogue ? $"dialogue_{header}" : null,
+            OldText = oldText,
+            OriginalStatement = original,
+            TranslationText = translation
+        };
 
     private static void Document(ProjectSnapshot snapshot, params TranslationUnit[] units)
     {
